@@ -1239,9 +1239,10 @@ async function checkAutoPromotion(discordId) {
         if (threshold <= 0 || p.points < threshold) break;
         const oldRank = p.rank;
         p.rank = CONFIG.MILITARY_RANKS[idx + 1];
-        p.points -= threshold;
         promoted = true;
         await logEvent({ action: "ترقية تلقائية", discordId, discordTag: p.discordTag, actorId: "نظام تلقائي", actorTag: "🤖 نظام تلقائي", details: `${oldRank} ← ${p.rank} (وصل للنقاط المطلوبة)` });
+        const nextThreshold = await getThreshold(p.rank, settings);
+        if (nextThreshold <= threshold) break;
     }
     if (promoted) {
         p.warnings.push({
@@ -4711,7 +4712,10 @@ app.post("/api/senior/personnel/:discord/update", ensureSeniorAdmin, async (req,
         update.rank = newRank;
 
         const explicitPoints = points !== undefined && points !== "" && !isNaN(parseInt(points));
-        if (!explicitPoints && existing && newRank !== existing.rank) update.points = await pointsForReachingRank(newRank, settings);
+        if (!explicitPoints && existing && newRank !== existing.rank) {
+            const base = await pointsForReachingRank(newRank, settings);
+            update.points = rankIndex(newRank) > rankIndex(existing.rank) ? Math.max(existing.points || 0, base) : base;
+        }
     }
     if (points !== undefined && points !== "" && !isNaN(parseInt(points))) update.points = Math.max(0, parseInt(points));
 
@@ -6338,7 +6342,7 @@ app.post("/api/high-command/promotion-requests/:id/approve", ensureHighCommand, 
     const settings = await getSettings();
     const oldRank = p.rank;
     p.rank = r.toRank;
-    p.points = r.direction === "up" ? await pointsForReachingRank(r.toRank, settings) : 0;
+    p.points = r.direction === "up" ? Math.max(p.points || 0, await pointsForReachingRank(r.toRank, settings)) : 0;
     await p.save();
     r.status = "approved"; r.reviewedBy = req.user.id; r.reviewedByTag = req.user.username + " (القيادة العليا)"; r.reviewedAt = new Date();
     await r.save();
@@ -8320,7 +8324,8 @@ app.post("/api/support/admin/tickets/:id/person", async (req, res) => {
         if (!CONFIG.MILITARY_RANKS.includes(newRank)) return res.status(400).json({ error: "رتبة غير موجودة" });
         if (newRank !== p.rank) {
             update.rank = newRank;
-            update.points = await pointsForReachingRank(newRank);
+            const base = await pointsForReachingRank(newRank);
+            update.points = rankIndex(newRank) > rankIndex(p.rank) ? Math.max(p.points || 0, base) : base;
         }
     }
     if (sector !== undefined) {
@@ -10777,6 +10782,7 @@ const FlNotif = mongoose.model("FlNotif", new mongoose.Schema({
     type: { type: String, default: "info" },       // info / success / warning / danger
     body: String,
     url: { type: String, default: "/" },           // وين يودّيك الضغط على الإشعار (?go=...)
+    meta: { type: mongoose.Schema.Types.Mixed, default: null },
     read: { type: Boolean, default: false },
     createdAt: { type: Date, default: Date.now, index: true },
 }));
@@ -10800,18 +10806,20 @@ const FL_NOTIF_KINDS = [
     ["notice-",     "warning", "📌 إشعار إداري"],          // الإشعار الإداري توست برتقالي
     ["adm-",        "info",    "📢 رسالة من الإدارة"],     // إشعار مخصص من الكبار (النوع يتحدد من level)
     ["bank-",       "info",    "🏦 بنك فلاش"],
+    ["gs-circ-",    "info",    "📢 تعميم من قائد الأمن العام"],
+    ["gs-pr-",      "info",    "⭐ طلب نقاط / رتب"],
 ];
 function flNotifMeta(opts) {
     const tag = String(opts.tag || "");
     const m = FL_NOTIF_KINDS.find(k => tag.startsWith(k[0]));
-    const type = ["info", "success", "warning", "danger"].includes(opts.level) ? opts.level : (m ? m[1] : "info");
+    const type = ["info", "success", "warning", "danger", "circular"].includes(opts.level) ? opts.level : (m ? m[1] : "info");
     return { type, label: String(opts.label || (m ? m[2] : "🔔 إشعار")).slice(0, 60), kind: m ? m[0] : "gen" };
 }
 async function flRecordNotif(uid, opts) {
     try {
         if (!uid || !opts || opts.noRecord || !opts.body) return;
         const meta = flNotifMeta(opts);
-        const doc = await FlNotif.create({ uid: String(uid), kind: meta.kind, label: meta.label, type: meta.type, body: String(opts.body).slice(0, 300), url: opts.url || pushUrlFor(opts.tag) });
+        const doc = await FlNotif.create({ uid: String(uid), kind: meta.kind, label: meta.label, type: meta.type, body: String(opts.body).slice(0, 300), url: opts.url || pushUrlFor(opts.tag), meta: opts.meta || null });
         sseBroadcast("fnotif", { id: String(doc._id) }, c => c.uid === String(uid));
     } catch (e) { console.error("❌ fnotif:", e.message); }
 }
@@ -10823,7 +10831,7 @@ app.get("/api/fnotif", async (req, res) => {
         const list = await FlNotif.find({ uid: req.user.id, read: false }).sort({ createdAt: -1 }).limit(20).lean();
         const since = parseInt(req.query.since, 10);
         const unseen = since > 0 ? await FlNotif.countDocuments({ uid: req.user.id, createdAt: { $gt: new Date(since) } }) : 0;
-        res.json({ unseen, list: list.map(n => ({ id: String(n._id), type: n.type, kind: n.kind, label: n.label, body: n.body, url: n.url, createdAt: n.createdAt })) });
+        res.json({ unseen, list: list.map(n => ({ id: String(n._id), type: n.type, kind: n.kind, label: n.label, body: n.body, url: n.url, createdAt: n.createdAt, meta: n.type === "circular" ? (n.meta || null) : null })) });
     } catch (e) { res.json({ list: [] }); }
 });
 // سجل الإشعارات (آخر 30 يوم) لمركز الإشعارات
@@ -10831,7 +10839,7 @@ app.get("/api/fnotif/all", async (req, res) => {
     if (!req.isAuthenticated()) return res.json({ list: [] });
     try {
         const list = await FlNotif.find({ uid: req.user.id }).sort({ createdAt: -1 }).limit(50).lean();
-        res.json({ list: list.map(n => ({ id: String(n._id), type: n.type, label: n.label, body: n.body, url: n.url, createdAt: n.createdAt })) });
+        res.json({ list: list.map(n => ({ id: String(n._id), type: n.type, label: n.label, body: n.body, url: n.url, createdAt: n.createdAt, meta: n.type === "circular" ? (n.meta || null) : null })) });
     } catch (e) { res.json({ list: [] }); }
 });
 app.put("/api/fnotif/read", async (req, res) => {
@@ -12742,18 +12750,6 @@ app.get("/", (req, res) => {
     body { background: linear-gradient(135deg, #0a1628 0%, #0d1f3c 40%, #0a2744 70%, #0d3060 100%); color: var(--text); min-height: 100vh; }
     #warn-banner { position: sticky; top: 0; z-index: 1000; width: 100%; background: linear-gradient(90deg,#7f1d1d,#991b1b); color: #fecaca; text-align: center; padding: 10px 14px; font-weight: bold; font-size: 13px; box-shadow: 0 2px 10px rgba(0,0,0,0.4); }
     nav { background: rgba(5,15,30,0.95); backdrop-filter: blur(15px); border-bottom: 1px solid rgba(59,130,246,0.3); padding: 0 1.2rem; display: flex; align-items: center; justify-content: space-between; height: 62px; position: sticky; top: 37px; z-index: 900; }
-    #fm-overlay { position: fixed; inset: 0; background: rgba(5,10,20,0.72); backdrop-filter: blur(3px); z-index: 7000; display: none; align-items: center; justify-content: center; padding: 16px; }
-    #fm-overlay.open { display: flex; }
-    #fm-box { background: linear-gradient(160deg, #0d1f3c, #0a1628); border: 1px solid var(--border); border-radius: 14px; width: 100%; max-width: 380px; padding: 20px; box-shadow: 0 15px 45px rgba(0,0,0,0.5); animation: fmPop .15s ease; }
-    @keyframes fmPop { from { transform: scale(0.94); opacity: 0; } to { transform: scale(1); opacity: 1; } }
-    #fm-msg { font-size: 15px; line-height: 1.6; margin-bottom: 14px; white-space: pre-wrap; }
-    #fm-input { width: 100%; background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 8px; color: var(--text); padding: 10px 12px; font-size: 14px; margin-bottom: 16px; font-family: inherit; }
-    #fm-input:focus { outline: none; border-color: var(--gold-soft); }
-    #fm-actions { display: flex; gap: 10px; justify-content: flex-start; }
-    #fm-actions button { border: none; border-radius: 8px; padding: 9px 18px; font-size: 14px; font-weight: bold; cursor: pointer; font-family: inherit; }
-    #fm-ok { background: linear-gradient(135deg, var(--gold), var(--green)); color: #fff; }
-    #fm-cancel { background: rgba(255,255,255,0.08); color: var(--text); }
-    #fm-ok:active, #fm-cancel:active { transform: scale(0.97); }
     .cs-wrap { position: relative; margin-bottom: 10px; }
     .cs-trigger { width: 100%; text-align: right; background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 8px; color: var(--text); padding: 10px 12px; font-size: 14px; font-family: inherit; cursor: pointer; display: flex; justify-content: space-between; align-items: center; }
     .cs-trigger::after { content: '˅'; color: var(--muted); margin-inline-start: 8px; }
@@ -13496,16 +13492,6 @@ ${__DEV_MODE__ ? '<div style="position:fixed;top:0;left:50%;transform:translateX
     <button id="owner-stealth-btn" class="btn sm" style="background:#374151;" onclick="offaToggleStealth()">👻 وضع التخفي</button>
     <button id="owner-lock-btn" class="btn sm danger" onclick="offaToggleLockdown()">🚨 إغلاق الموقع</button>
 </div>
-<div id="fm-overlay">
-    <div id="fm-box">
-        <div id="fm-msg"></div>
-        <input id="fm-input" type="text">
-        <div id="fm-actions">
-            <button id="fm-ok" type="button"></button>
-            <button id="fm-cancel" type="button">إلغاء</button>
-        </div>
-    </div>
-</div>
 <div id="photo-page" onclick="if(event.target===this) closePhotoPage()">
   <div class="pp-card">
     <div class="pp-bar"><span class="pp-title">📷 الصورة</span><button class="pp-back" onclick="closePhotoPage()">✕ إغلاق</button></div>
@@ -13693,36 +13679,6 @@ function toast(msg) {
     const t = document.getElementById('toast');
     t.textContent = msg; t.style.display = 'block';
     setTimeout(() => t.style.display = 'none', 2800);
-}
-function _fmOpen(msg, opts) {
-    return new Promise(resolve => {
-        const overlay = document.getElementById('fm-overlay');
-        const input = document.getElementById('fm-input');
-        const okBtn = document.getElementById('fm-ok');
-        const cancelBtn = document.getElementById('fm-cancel');
-        document.getElementById('fm-msg').textContent = msg;
-        input.style.display = opts.isPrompt ? 'block' : 'none';
-        input.value = opts.defaultValue != null ? opts.defaultValue : '';
-        okBtn.textContent = opts.okText || 'تأكيد';
-        overlay.classList.add('open');
-        if (opts.isPrompt) setTimeout(() => { input.focus(); input.select(); }, 30);
-        function cleanup(result) {
-            overlay.classList.remove('open');
-            okBtn.onclick = null; cancelBtn.onclick = null;
-            input.onkeydown = null; overlay.onclick = null;
-            resolve(result);
-        }
-        okBtn.onclick = () => cleanup(opts.isPrompt ? input.value : true);
-        cancelBtn.onclick = () => cleanup(opts.isPrompt ? null : false);
-        overlay.onclick = (e) => { if (e.target === overlay) cleanup(opts.isPrompt ? null : false); };
-        if (opts.isPrompt) input.onkeydown = (e) => { if (e.key === 'Enter') cleanup(input.value); if (e.key === 'Escape') cleanup(null); };
-    });
-}
-function promptModal(msg, defaultValue) {
-    return _fmOpen(msg, { isPrompt: true, defaultValue, okText: 'تأكيد' });
-}
-function confirmModal(msg) {
-    return _fmOpen(msg, { isPrompt: false, okText: 'متأكد' });
 }
 function csToggle(baseId) {
     const menu = document.getElementById(baseId + '-menu');
@@ -16181,7 +16137,36 @@ function fnToast(n) {
     var closed = false;
     function close() { if (closed) return; closed = true; t.classList.add('out'); setTimeout(function () { t.remove(); }, 280); }
     setTimeout(close, FN_MS);
-    t.onclick = function () { close(); fnGo(n); };
+    var sx = 0, dx = 0, drag = false, moved = false;
+    t.style.touchAction = 'pan-y';
+    t.addEventListener('pointerdown', function (e) {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        sx = e.clientX; dx = 0; drag = true; moved = false;
+        t.style.transition = 'none';
+        try { t.setPointerCapture(e.pointerId); } catch (x) {}
+    });
+    t.addEventListener('pointermove', function (e) {
+        if (!drag || closed) return;
+        dx = e.clientX - sx;
+        if (Math.abs(dx) > 8) moved = true;
+        t.style.transform = 'translateX(' + (dx > 0 ? dx : dx * 0.15) + 'px)';
+        t.style.opacity = String(Math.max(0.3, 1 - Math.max(0, dx) / 260));
+        if (dx >= 140) {
+            drag = false; closed = true; moved = true;
+            t.style.transition = 'transform 0.2s, opacity 0.2s';
+            t.style.transform = 'translateX(340px)'; t.style.opacity = '0';
+            setTimeout(function () { t.remove(); }, 230);
+        }
+    });
+    function endDrag() {
+        if (!drag) return;
+        drag = false;
+        if (closed) return;
+        t.style.transition = ''; t.style.transform = ''; t.style.opacity = '';
+    }
+    t.addEventListener('pointerup', endDrag);
+    t.addEventListener('pointercancel', endDrag);
+    t.onclick = function () { if (moved) { moved = false; return; } close(); fnGo(n); };
     if (type === 'warning') fnVib([300, 100, 300, 100, 200]); else if (type === 'success') fnVib([30, 60, 30]); else fnVib([40]);
 }
 function fnDanger(n) {
@@ -16227,6 +16212,7 @@ async function fnCheck() {
             if (FN.shown[n.id]) return;
             FN.shown[n.id] = 1;
             if (n.kind === 'warn-') { checkPendingWarning(); markRead.push(n.id); return; }
+            if (n.type === 'circular') { fnCircular(n); return; }
             if (n.type === 'danger') { fnDanger(n); return; }
             markRead.push(n.id);
             if (Date.now() - new Date(n.createdAt).getTime() < 86400000) toasts.push(n);
@@ -16251,7 +16237,7 @@ function fnEnsureBell() {
     bell.onclick = fnOpenCenter;
     document.body.appendChild(bell);
 }
-var FN_ICONS = { info: '🔵', success: '🟢', warning: '🟠', danger: '🔴' };
+var FN_ICONS = { info: '🔵', success: '🟢', warning: '🟠', danger: '🔴', circular: '📢' };
 async function fnOpenCenter() {
     if (document.getElementById('fn-center')) return;
     var ov = fnEl('div', 'fn-ct-ov'); ov.id = 'fn-center';
@@ -16274,6 +16260,7 @@ async function fnOpenCenter() {
             it.appendChild(fnEl('div', 'fn-ct-m', n.body || ''));
             it.appendChild(fnEl('div', 'fn-ct-d', new Date(n.createdAt).toLocaleString('ar-SA')));
             if (n.url && n.url.indexOf('go=') > -1) it.onclick = function () { close(); fnGo(n); };
+            if (n.type === 'circular' && n.meta) it.onclick = function () { close(); fnCircular(n); };
             body.appendChild(it);
         });
     } catch (e) { body.textContent = 'تعذر تحميل الإشعارات.'; }
@@ -17075,6 +17062,7 @@ function renderFabs() {
     if (ME.isSeniorAdmin) fabs.push({ label: '🛡️ لوحة كبار المسؤولين', fn: 'renderAdmin()' });
     if (ME.isHighCommand) fabs.push({ label: '⭐ القيادة العليا', fn: 'renderHighCommandPanel()' });
     if (ME.cyber && (ME.cyber.isMember || ME.cyber.isLeader)) fabs.push({ label: '🛡️ الأمن السيبراني', fn: 'renderCyberPanel()' });
+    if (ME.gs && ME.gs.canOpen) fabs.push({ label: '🛡️ إدارة الأمن العام', fn: 'renderGsPanel()' });
     if (ME.media && ME.media.canOpen) fabs.push({ label: '📸 الهيئة الإعلامية', fn: 'renderMediaPanel()' });
     if (ME.isViolationsOfficer) fabs.push({ label: '⚖️ مسؤول المخالفات', fn: 'renderViolationsOfficerPanel()' });
     if (ME.isMPReviewer) fabs.push({ label: '🚔 مراجعة الشرطة العسكرية', fn: 'renderMPReviewPanel()' });
@@ -17818,6 +17806,7 @@ function renderDashboard() {
             </div>
             <div class="row" style="gap:8px;">
                 <button class="btn sm btn-checkout" onclick="flBankOpen()">🏦 بنك فلاش</button>
+                \${(ME.tg && (ME.tg.canSubmit || ME.tg.hasDecisions || ME.isHighCommand)) ? tgDashBtn() : ''}
                 \${ME.isAdmin ? '<button class="btn gray sm" onclick="renderAdmin()">لوحة الإدارة</button>' : ''}
                 \${(ME.sectorInfo && ME.sectorInfo.sector !== 'cyber' && ME.sectorInfo.sector !== 'media') ? \`<button class="btn gray sm" onclick="renderSectorPanel()">قيادة \${ME.sectorInfo.sectorLabel}</button>\` : ''}
                 <a class="btn gray sm" href="/auth/logout">خروج</a>
@@ -22252,7 +22241,7 @@ async function loadThresholds() {
     if (!box) return;
     box.innerHTML = \`<div class="card">
         <h3>نقاط الترقية بين الرتب</h3>
-        <p style="color:var(--muted);font-size:12px;margin-bottom:10px;">حدد كم نقطة يحتاجها العسكري بكل رتبة عشان يترقى للي بعدها.</p>
+        <p style="color:var(--muted);font-size:12px;margin-bottom:10px;">اكتب مجموع النقاط (تراكمي) اللي يوصله العسكري ويترقى للرتبة اللي بعدها. النقاط ما تنخصم عند الترقية وتكمل، ولازم كل رتبة تكون أكبر من اللي قبلها (مثال: 20 ثم 40 ثم 60).</p>
         \${ranks.map((r, i) => i === ranks.length - 1 ? '' : \`
             <div class="row" style="margin-bottom:8px;">
                 <span style="font-size:13px;">\${r} ——> \${ranks[i+1]}</span>
@@ -27423,14 +27412,15 @@ async function tgMeBadge(uid, settings) {
         const info = await tgSenderInfo(uid);
         out.canSubmit = info.canSubmit;
         const gs = gsRoleOf(uid, settings);
-        const [u, dAny, dUnread, gsP, hcP] = await Promise.all([
+        const [u, dAny, dUnread, gsP, hcP, prP] = await Promise.all([
             Telegram.countDocuments({ uid, unreadSender: { $gt: 0 } }),
             GsDecision.exists({ status: "issued", "recipients.uid": uid }),
             GsDecision.countDocuments({ status: "issued", recipients: { $elemMatch: { uid, readAt: null } } }),
             gs.canOpen ? Telegram.countDocuments({ unreadGs: { $gt: 0 }, status: { $ne: "closed" } }) : 0,
             tgIsHC(uid, settings) ? Telegram.countDocuments({ status: "forwarded" }) : 0,
+            gs.isLeader ? GsPointsReq.countDocuments({ status: "pending" }) : 0,
         ]);
-        out.unread = u; out.hasDecisions = !!dAny; out.unreadDec = dUnread; out.gsPending = gsP; out.hcPending = hcP;
+        out.unread = u; out.hasDecisions = !!dAny; out.unreadDec = dUnread; out.gsPending = gsP + prP; out.hcPending = hcP;
     } catch (e) { }
     return out;
 }
@@ -27761,7 +27751,12 @@ app.post("/api/gs/decisions/issue", gsAuth, async (req, res) => {
             if (d) source = d.source;
         }
         if (!d) d = await GsDecision.create({ no, kind, title, body, status: "issued", source, fromId: req.user.id, fromName: name, targets, issuedAt: new Date(), issuedById: req.user.id, issuedByName: name, recipients });
-        flNotifyMany(uids, { title: CONFIG.SITE_NAME, body: "📜 " + (kind === "circular" ? "تعميم" : "قرار") + " جديد من الإدارة العامة للأمن العام: " + title, tag: "gs-dec-" + d._id, ttl: 86400 * 3 }).catch(() => { });
+        if (kind === "circular" && req.gs && req.gs.isCommander) {
+            const meta = { id: String(d._id), no, title, body, from: name, at: new Date().toISOString() };
+            flNotifyMany(uids, { title: CONFIG.SITE_NAME, body: "📢 تعميم جديد من قائد الأمن العام: " + title, tag: "gs-circ-" + d._id, level: "circular", label: "📢 تعميم من قائد الأمن العام", meta, urgent: true, ttl: 86400 * 3 }).catch(() => { });
+        } else {
+            flNotifyMany(uids, { title: CONFIG.SITE_NAME, body: "📜 " + (kind === "circular" ? "تعميم" : "قرار") + " جديد من الإدارة العامة للأمن العام: " + title, tag: "gs-dec-" + d._id, ttl: 86400 * 3 }).catch(() => { });
+        }
         await gsLog("decision", "إصدار " + (kind === "circular" ? "تعميم" : "قرار") + " رقم " + no + " — " + title + " (" + uids.length + " مستلم)", req.user.id, name, no);
         res.json({ ok: true, no, recipients: uids.length });
     } catch (e) { console.error("❌ gs issue:", e.message); res.status(500).json({ error: "تعذر إصدار القرار" }); }
@@ -27789,7 +27784,7 @@ app.get("/api/gs/people", gsAuth, async (req, res) => {
     const list = await Personnel.find(cond, { registeredName: 1, rank: 1, unit: 1, points: 1, leaveBalance: 1, warnings: 1, isBlocked: 1, cardNumber: 1, discord: 1 }).sort({ points: -1 }).limit(40).lean();
     const at = await AttStatus.find({ uid: { $in: list.map(p => p.discord) } }, { uid: 1, status: 1 }).lean();
     const inSet = new Set(at.filter(a => a.status === "in").map(a => a.uid));
-    res.json({ list: list.map(p => ({ name: p.registeredName, rank: p.rank, unit: p.unit, sector: CONFIG.SECTORS[secOf[p.discord]] || "-", points: p.points || 0, leave: p.leaveBalance == null ? null : p.leaveBalance, warns: (p.warnings || []).length, blocked: !!p.isBlocked, card: p.cardNumber || "-", inNow: inSet.has(p.discord) })) });
+    res.json({ list: list.map(p => ({ id: p.discord, name: p.registeredName, rank: p.rank, unit: p.unit, sector: CONFIG.SECTORS[secOf[p.discord]] || "-", points: p.points || 0, leave: p.leaveBalance == null ? null : p.leaveBalance, warns: (p.warnings || []).length, blocked: !!p.isBlocked, card: p.cardNumber || "-", inNow: inSet.has(p.discord) })) });
 });
 app.get("/api/gs/top", gsAuth, async (req, res) => {
     const out = [];
@@ -27803,6 +27798,152 @@ app.get("/api/gs/top", gsAuth, async (req, res) => {
 app.get("/api/gs/log", gsAuth, async (req, res) => {
     const list = await GsLog.find().sort({ createdAt: -1 }).limit(100).lean();
     res.json({ list: list.map(l => ({ kind: l.kind, text: l.text, by: l.byName, at: l.createdAt })) });
+});
+
+const GsPointsReq = mongoose.model("GsPointsReq", new mongoose.Schema({
+    no: { type: Number, index: true },
+    kind: { type: String, default: "points" },
+    targetUid: { type: String, index: true },
+    targetName: String, targetRank: String, targetUnit: String, targetSector: String,
+    delta: { type: Number, default: 0 },
+    toRank: { type: String, default: null },
+    reason: String,
+    status: { type: String, default: "pending", index: true },
+    byId: { type: String, index: true }, byName: String, byRole: String,
+    decidedById: { type: String, default: null }, decidedByName: { type: String, default: null }, decidedAt: { type: Date, default: null },
+    rejectReason: { type: String, default: null },
+    createdAt: { type: Date, default: Date.now },
+}));
+function gsPrWhat(r) {
+    if (r.kind === "rank") {
+        const up = rankIndex(r.toRank) > rankIndex(r.targetRank);
+        return (up ? "ترقية " : "تنزيل ") + r.targetName + " من " + r.targetRank + " إلى " + r.toRank;
+    }
+    return (r.delta >= 0 ? "إضافة " : "خصم ") + Math.abs(r.delta) + " نقطة لـ" + r.targetName;
+}
+function gsPrRow(r) {
+    return { id: String(r._id), no: r.no, kind: r.kind, targetUid: r.targetUid, targetName: r.targetName, targetRank: r.targetRank, targetUnit: r.targetUnit, targetSector: r.targetSector, delta: r.delta, toRank: r.toRank, reason: r.reason, status: r.status, byName: r.byName, byRole: r.byRole, decidedByName: r.decidedByName, decidedAt: r.decidedAt, rejectReason: r.rejectReason, createdAt: r.createdAt, what: gsPrWhat(r), up: r.kind === "rank" ? rankIndex(r.toRank) > rankIndex(r.targetRank) : null };
+}
+function gsPoke(uid) { try { sseBroadcast("fnotif", { id: "gs" }, c => c.uid === String(uid)); } catch (e) { } }
+async function gsPrApply(r, actorId, actorName) {
+    const settings = await getSettings();
+    const byTag = "قيادة الأمن العام";
+    const p = await Personnel.findOne({ discord: r.targetUid });
+    if (!p) return { ok: false, error: "الفرد غير موجود" };
+    const what = gsPrWhat(r);
+    if (r.kind === "points") {
+        const oldPoints = p.points || 0;
+        await Personnel.updateOne({ discord: r.targetUid }, { $inc: { points: r.delta } });
+        await Personnel.updateOne({ discord: r.targetUid, points: { $lt: 0 } }, { $set: { points: 0 } });
+        const after = await Personnel.findOne({ discord: r.targetUid }, { points: 1 }).lean();
+        const newPoints = after ? (after.points || 0) : oldPoints;
+        const gain = r.delta >= 0, amt = Math.abs(r.delta);
+        await pushNoticeTo(r.targetUid, "⭐ تم " + (gain ? "إضافة " : "خصم ") + amt + " نقطة " + (gain ? "لك" : "من نقاطك") + " بموافقة قيادة الأمن العام. نقاطك الآن: " + newPoints + ".\nالسبب: " + (r.reason || "-"), actorId, byTag);
+        if (r.byId && r.byId !== actorId) await pushNoticeTo(r.byId, "✅ انقبل طلبك: " + what + " (اعتمده " + actorName + ").", actorId, byTag);
+        await logEvent({ action: "تعديل نقاط", discordId: r.targetUid, discordTag: p.discordTag, actorId, actorTag: byTag, details: oldPoints + " ← " + newPoints + " (" + fmtDelta(newPoints - oldPoints) + ") — طلب " + r.byName + " (" + r.byRole + ") — اعتماد " + actorName + " — السبب: " + (r.reason || "-") });
+        notifyHighCommandOfPoints({ targetName: p.registeredName || p.discordTag, targetTag: p.discordTag, oldPoints, newPoints, delta: newPoints - oldPoints, actorTag: byTag + " (طلب " + r.byName + " — اعتماد " + actorName + ")", reason: r.reason || "-" }).catch(() => { });
+        if (gain) { try { await checkAutoPromotion(r.targetUid); } catch (e) { console.error("❌ gs checkAutoPromotion:", e.message); } }
+    } else {
+        const oldRank = p.rank;
+        const up = rankIndex(r.toRank) > rankIndex(oldRank);
+        const base = await pointsForReachingRank(r.toRank, settings);
+        p.rank = r.toRank;
+        p.points = up ? Math.max(p.points || 0, base) : base;
+        await p.save();
+        await pushNoticeTo(r.targetUid, "🎖️ تمت " + (up ? "ترقيتك" : "تنزيلك") + " من " + oldRank + " إلى " + r.toRank + " — بموافقة قيادة الأمن العام.\nالسبب: " + (r.reason || "-"), actorId, byTag);
+        if (r.byId && r.byId !== actorId) await pushNoticeTo(r.byId, "✅ انقبل طلبك: " + what + " (اعتمده " + actorName + ").", actorId, byTag);
+        await logEvent({ action: up ? "ترقية عسكري" : "تنزيل عسكري", discordId: p.discord, discordTag: p.discordTag, actorId, actorTag: byTag, details: oldRank + " ← " + r.toRank + " — طلب " + r.byName + " (" + r.byRole + ") — اعتماد " + actorName + " — السبب: " + (r.reason || "-") });
+    }
+    gsPoke(r.targetUid); if (r.byId) gsPoke(r.byId);
+    flNotifyMany(hcIds(settings), { title: CONFIG.SITE_NAME, body: "🎖️ بقرار الأمن العام: " + what, tag: "gs-pr-hc-" + r.no, level: "info", label: "🎖️ قرار من الأمن العام", ttl: 86400 }).catch(() => { });
+    return { ok: true };
+}
+app.get("/api/gs/pr/meta", gsAuth, async (req, res) => {
+    res.json({ ranks: CONFIG.MILITARY_RANKS, canSubmit: !!req.gs.isGS, canApprove: !!req.gs.isLeader, role: gsRoleLabel(req.gs) });
+});
+app.get("/api/gs/pr/list", gsAuth, async (req, res) => {
+    try {
+        const st = String(req.query.status || "");
+        const vis = (req.gs.isLeader || req.gs.senior) ? {} : { byId: req.user.id };
+        const cond = Object.assign({}, vis);
+        if (["pending", "approved", "rejected"].includes(st)) cond.status = st;
+        const [list, pending] = await Promise.all([
+            GsPointsReq.find(cond).sort({ createdAt: -1 }).limit(100).lean(),
+            GsPointsReq.countDocuments(Object.assign({}, vis, { status: "pending" })),
+        ]);
+        res.json({ list: list.map(x => Object.assign(gsPrRow(x), { mine: x.byId === req.user.id })), pending });
+    } catch (e) { res.status(500).json({ error: "تعذر التحميل" }); }
+});
+app.post("/api/gs/pr/submit", gsAuth, async (req, res) => {
+    try {
+        if (!req.gs.isGS) return res.status(403).json({ error: "التقديم لإدارة الأمن العام وقيادتها فقط" });
+        const b = req.body || {};
+        const kind = b.kind === "rank" ? "rank" : "points";
+        const targetUid = String(b.targetUid || "").trim();
+        const reason = String(b.reason || "").trim().slice(0, 500);
+        if (!targetUid) return res.status(400).json({ error: "حدد الفرد" });
+        if (targetUid === req.user.id) return res.status(400).json({ error: "ما تقدر تعدّل نقاطك أو رتبتك بنفسك" });
+        if (reason.length < 3) return res.status(400).json({ error: "اكتب السبب" });
+        const acc = await Account.findOne({ uid: targetUid, status: "approved", sector: { $in: GS_SECTOR_KEYS } }, { uid: 1, sector: 1 }).lean();
+        if (!acc) return res.status(400).json({ error: "الفرد لازم يكون من الدوريات أو أمن الطرق أو المكافحة" });
+        const p = await Personnel.findOne({ discord: targetUid }, { registeredName: 1, rank: 1, unit: 1, points: 1 }).lean();
+        if (!p || !p.registeredName) return res.status(400).json({ error: "الفرد غير مسجل بالموقع" });
+        let delta = 0, toRank = null;
+        if (kind === "points") {
+            delta = parseInt(b.delta, 10);
+            if (!delta || isNaN(delta)) return res.status(400).json({ error: "اكتب عدد النقاط" });
+            if (Math.abs(delta) > 500) return res.status(400).json({ error: "الحد الأقصى 500 نقطة بالطلب الواحد" });
+        } else {
+            toRank = String(b.toRank || "");
+            if (!CONFIG.MILITARY_RANKS.includes(toRank)) return res.status(400).json({ error: "رتبة غير معروفة" });
+            if (toRank === p.rank) return res.status(400).json({ error: "هذي رتبته الحالية" });
+        }
+        if (!req.gs.isLeader) {
+            const open = await GsPointsReq.countDocuments({ byId: req.user.id, status: "pending" });
+            if (open >= 20) return res.status(429).json({ error: "عندك طلبات كثيرة بانتظار الاعتماد" });
+        }
+        const byName = await mediaName(req.user.id);
+        const no = await gsNextNo("pr");
+        const r = await GsPointsReq.create({ no, kind, targetUid, targetName: p.registeredName, targetRank: p.rank, targetUnit: p.unit, targetSector: CONFIG.SECTORS[acc.sector] || "-", delta, toRank, reason, byId: req.user.id, byName, byRole: gsRoleLabel(req.gs) });
+        await gsLog("points", "رفع طلب رقم " + no + ": " + gsPrWhat(r), req.user.id, byName, no);
+        if (req.gs.isLeader) {
+            const out = await gsPrApply(r, req.user.id, byName);
+            if (!out.ok) { await GsPointsReq.updateOne({ _id: r._id }, { $set: { status: "rejected", rejectReason: out.error, decidedById: req.user.id, decidedByName: byName, decidedAt: new Date() } }); return res.status(400).json({ error: out.error }); }
+            await GsPointsReq.updateOne({ _id: r._id }, { $set: { status: "approved", decidedById: req.user.id, decidedByName: byName, decidedAt: new Date() } });
+            await gsLog("points", "تنفيذ مباشر رقم " + no + ": " + gsPrWhat(r), req.user.id, byName, no);
+            return res.json({ ok: true, applied: true, no });
+        }
+        const g = (req.settings && req.settings.generalSecurity) || {};
+        const leaders = [g.commanderId, g.deputyId].filter(Boolean);
+        flNotifyMany(leaders, { title: CONFIG.SITE_NAME, body: "📝 طلب بانتظار اعتمادك من " + byName + ": " + gsPrWhat(r), tag: "gs-pr-" + no, level: "warning", label: "📝 طلب بانتظار الاعتماد", ttl: 86400 * 2 }).catch(() => { });
+        res.json({ ok: true, applied: false, no });
+    } catch (e) { console.error("❌ gs pr submit:", e.message); res.status(500).json({ error: "تعذر رفع الطلب" }); }
+});
+app.post("/api/gs/pr/:id/decide", gsAuth, async (req, res) => {
+    try {
+        if (!req.gs.isLeader) return res.status(403).json({ error: "الاعتماد لقائد الأمن العام ونائبه فقط" });
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+        const approve = !!(req.body && req.body.approve);
+        const reason = String((req.body && req.body.reason) || "").trim().slice(0, 300);
+        if (!approve && reason.length < 2) return res.status(400).json({ error: "اكتب سبب الرفض" });
+        const name = await mediaName(req.user.id);
+        const r = await GsPointsReq.findOneAndUpdate({ _id: req.params.id, status: "pending" }, { $set: { status: approve ? "approved" : "rejected", decidedById: req.user.id, decidedByName: name, decidedAt: new Date(), rejectReason: approve ? null : reason } }, { new: true });
+        if (!r) return res.status(404).json({ error: "الطلب غير موجود أو تم البت فيه" });
+        if (approve) {
+            const out = await gsPrApply(r, req.user.id, name);
+            if (!out.ok) { await GsPointsReq.updateOne({ _id: r._id }, { $set: { status: "rejected", rejectReason: out.error } }); return res.status(400).json({ error: out.error }); }
+        } else {
+            await pushNoticeTo(r.byId, "❌ انرفض طلبك: " + gsPrWhat(r) + ". السبب: " + reason, req.user.id, "قيادة الأمن العام");
+            gsPoke(r.byId);
+        }
+        await gsLog("points", (approve ? "اعتماد" : "رفض") + " الطلب رقم " + r.no + ": " + gsPrWhat(r), req.user.id, name, r.no);
+        res.json({ ok: true });
+    } catch (e) { console.error("❌ gs pr decide:", e.message); res.status(500).json({ error: "تعذر البت بالطلب" }); }
+});
+app.post("/api/gs/pr/:id/cancel", gsAuth, async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+    const r = await GsPointsReq.deleteOne({ _id: req.params.id, byId: req.user.id, status: "pending" });
+    res.json({ ok: !!r.deletedCount });
 });
 
 // ───────── تعيين قيادة الإدارة العامة (كبار المسؤولين) ─────────
@@ -27856,6 +27997,7 @@ const GS_CLIENT_JS = String.raw`
 var TGS = { me: null, tab: 'new', back: 'renderTgPage()', files: [] };
 var GSS = { tab: 'ov', ov: null, filter: '' };
 function tgCss() {
+    tgoCss();
     if (document.getElementById('tg-css')) return;
     var s = document.createElement('style'); s.id = 'tg-css';
     s.textContent = '.tg-tabs{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px}' +
@@ -27938,15 +28080,6 @@ async function tgPickImages(inputId) {
 }
 
 /* ---------- صفحة البرقيات والقرارات (للجميع) ---------- */
-async function renderTgPage(tab) {
-    tgCss(); tvReset();
-    document.getElementById('app').innerHTML = '<div class="card row"><h2>📨 البرقيات والقرارات</h2><button class="btn gray sm" onclick="renderDashboard()">رجوع للوحتي</button></div>' +
-        '<div id="tg-tabs" class="tg-tabs"></div><div id="tg-body"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
-    try { TGS.me = await api('/api/tg/me', { noLock: true }); } catch (e) { return tgErr(e); }
-    var t = tgTabsList();
-    TGS.tab = (tab && t.some(function (x) { return x[0] === tab; })) ? tab : t[0][0];
-    tgPaintTabs(); tgLoad();
-}
 function tgTabsList() {
     var m = TGS.me || {}, t = [];
     if (m.canSubmit) t.push(['new', '✍️ برقية جديدة'], ['mine', '📋 برقياتي']);
@@ -28046,13 +28179,6 @@ async function tgDecToggle(id) {
 }
 
 /* ---------- تفاصيل البرقية (مقدم / إدارة / قيادة عليا) ---------- */
-async function tgOpen(id, role) {
-    tgCss(); tvReset();
-    var back = role === 'owner' ? "renderTgPage('mine')" : role === 'hc' ? "renderTgPage('hcin')" : "renderGsPanel('tg')";
-    TGS.back = back;
-    document.getElementById('app').innerHTML = '<div class="card row"><h2>📨 برقية</h2><button class="btn gray sm" onclick="' + back + '">رجوع</button></div><div id="tg-d"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
-    tgDetail(id);
-}
 async function tgDetail(id) {
     var box = document.getElementById('tg-d'); if (!box) return;
     var r;
@@ -28139,7 +28265,7 @@ async function tgForwardSend(id) {
 }
 
 /* ---------- لوحة الإدارة العامة للأمن العام ---------- */
-function gsTabsList() { return [['ov', '📊 نظرة عامة'], ['tg', '📨 البرقيات'], ['dec', '📜 القرارات والتعاميم'], ['ppl', '👥 الأفراد'], ['top', '🏆 الأفضل'], ['log', '🧾 السجل']]; }
+function gsTabsList() { return [['ov', '📊 نظرة عامة'], ['tg', '📨 البرقيات'], ['dec', '📜 القرارات والتعاميم'], ['pr', '⭐ النقاط والرتب'], ['ppl', '👥 الأفراد'], ['top', '🏆 الأفضل'], ['log', '🧾 السجل']]; }
 async function renderGsPanel(tab) {
     tgCss(); tvReset();
     document.getElementById('app').innerHTML = '<div class="card row"><h2>🛡️ الإدارة العامة للأمن العام</h2><button class="btn gray sm" onclick="renderDashboard()">رجوع للوحتي</button></div>' +
@@ -28159,6 +28285,7 @@ function gsLoad() {
     if (t === 'ov') return gsOverview();
     if (t === 'tg') return gsTelegrams();
     if (t === 'dec') return gsDecisions();
+    if (t === 'pr') return gsPr();
     if (t === 'ppl') return gsPeople('');
     if (t === 'top') return gsTop();
     if (t === 'log') return gsLog();
@@ -28343,6 +28470,426 @@ async function gsLeadRemove(role, id) {
     try { await api('/api/senior/gs/remove', { method: 'POST', body: JSON.stringify({ role: role, discordId: id }) }); toast('تم'); gsLeadLoad(); }
     catch (e) { toast(e.message); }
 }
+
+function tgoCss() {
+    if (document.getElementById('tgo-css')) return;
+    var c = [
+        '#tg-ov{position:fixed;inset:0;z-index:6500;display:flex;align-items:stretch;justify-content:center;background:rgba(2,6,18,.78);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);animation:tgoFade .25s ease}',
+        '.tgo-sheet{position:relative;width:100%;max-width:760px;display:flex;flex-direction:column;background:radial-gradient(900px 380px at 85% -10%,rgba(212,175,55,.16),transparent 60%),radial-gradient(700px 400px at 0% 110%,rgba(59,130,246,.16),transparent 60%),linear-gradient(170deg,#0a1a38,#060f24 70%);animation:tgoUp .35s cubic-bezier(.2,.9,.3,1);direction:rtl;overflow:hidden}',
+        '@media(min-width:800px){#tg-ov{padding:22px 0}.tgo-sheet{border-radius:24px;border:1px solid rgba(212,175,55,.35);box-shadow:0 30px 90px rgba(0,0,0,.6)}}',
+        '.tgo-head{position:relative;flex:0 0 auto;display:flex;align-items:center;gap:12px;padding:calc(14px + env(safe-area-inset-top,0px)) 16px 14px;border-bottom:1px solid rgba(212,175,55,.28);background:linear-gradient(180deg,rgba(212,175,55,.12),transparent)}',
+        '.tgo-seal{width:50px;height:50px;border-radius:50%;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-size:24px;background:radial-gradient(circle at 35% 30%,#fde68a,#d4af37 55%,#8a6a10);box-shadow:0 0 0 3px #0a1a38,0 0 0 5px rgba(212,175,55,.7),0 8px 22px rgba(212,175,55,.35)}',
+        '.tgo-ttl{font-size:17px;font-weight:900;color:#f5e6b0}',
+        '.tgo-sub{font-size:11.5px;color:#9fb3d9;margin-top:2px}',
+        '.tgo-x{margin-inline-start:auto;width:38px;height:38px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);color:#e5e7eb;font-size:17px;cursor:pointer}',
+        '#tg-ov-main{flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:12px 14px calc(22px + env(safe-area-inset-bottom,0px))}',
+        '#tg-ov .tg-tabs{padding:2px 0 12px}',
+        '#tg-ov .tg-tab{border-radius:999px;border:1px solid rgba(212,175,55,.3);background:rgba(255,255,255,.04);color:#e8dfc0;padding:9px 15px}',
+        '#tg-ov .tg-tab.on{background:linear-gradient(135deg,#f5d76e,#d4af37 60%,#b8860b);color:#1b1303;font-weight:800;border-color:transparent;box-shadow:0 6px 18px rgba(212,175,55,.3)}',
+        '#tg-ov .card{background:linear-gradient(160deg,rgba(255,255,255,.055),rgba(255,255,255,.02));border:1px solid rgba(212,175,55,.22);border-radius:16px;box-shadow:0 6px 20px rgba(0,0,0,.25)}',
+        '#tg-ov .tg-official{background:linear-gradient(180deg,#faf4e2,#f1e8cc);color:#2b2112;border:1px solid #cdb26a;outline:3px double rgba(205,178,106,.6);outline-offset:-8px;border-radius:10px;padding:20px 18px;font-family:Amiri,Traditional Arabic,Noto Naskh Arabic,serif;font-size:15.5px;line-height:2.15;box-shadow:inset 0 0 40px rgba(180,140,40,.15)}',
+        '#tg-ov input,#tg-ov textarea,#tg-ov select{font-size:16px}',
+        '.tgo-back{background:rgba(255,255,255,.07);border:1px solid rgba(212,175,55,.3);color:#f5e6b0;border-radius:12px;padding:8px 14px;font-size:13px;cursor:pointer;margin-bottom:10px;font-family:inherit}',
+        '@keyframes tgoFade{from{opacity:0}to{opacity:1}}',
+        '@keyframes tgoUp{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:none}}',
+        '.tgo-dash{background:linear-gradient(135deg,#8a6a10,#d4af37 55%,#f5d76e)!important;color:#1b1303!important;font-weight:800;border:1px solid rgba(255,243,176,.6)!important;box-shadow:0 4px 14px rgba(212,175,55,.35);position:relative}',
+        '.tgo-dash-badge{display:inline-block;min-width:18px;padding:0 5px;margin-inline-start:6px;border-radius:999px;background:#b91c1c;color:#fff;font-size:11px;line-height:18px;text-align:center}',
+        '.fn-ct-item.fn-ct-circular{border-color:rgba(212,175,55,.6)}',
+        '.cz-ov{position:fixed;inset:0;z-index:100002;display:flex;align-items:center;justify-content:center;padding:18px;background:radial-gradient(circle at 50% 30%,rgba(30,64,175,.3),rgba(3,7,18,.7));backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);animation:czFade .35s ease;touch-action:none;overscroll-behavior:contain}',
+        '.cz-ov.out{opacity:0;transition:opacity .25s}',
+        '.cz-box{position:relative;width:min(460px,100%);max-height:88vh;display:flex;flex-direction:column;border-radius:24px;background:linear-gradient(165deg,#0c2048,#07122a 55%,#0a1a36);box-shadow:0 30px 90px rgba(0,0,0,.65),0 0 70px rgba(59,130,246,.25);animation:czPop .6s cubic-bezier(.2,1.1,.3,1);overflow:hidden;direction:rtl}',
+        '.cz-box:before{content:"";position:absolute;inset:0;border-radius:24px;padding:2px;background:linear-gradient(110deg,#f5d76e,#8a6a10,#fff3b0,#8a6a10,#f5d76e);background-size:300% 100%;animation:czSheen 4s linear infinite;-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none;z-index:3}',
+        '.cz-top{position:relative;flex:0 0 auto;text-align:center;padding:26px 18px 14px;background:linear-gradient(180deg,rgba(212,175,55,.16),transparent),repeating-linear-gradient(135deg,rgba(255,255,255,.025) 0 8px,transparent 8px 16px)}',
+        '.cz-crest{width:82px;height:82px;margin:0 auto 10px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:40px;background:radial-gradient(circle at 35% 30%,#fde68a,#d4af37 55%,#8a6a10);box-shadow:0 0 0 5px #0c2048,0 0 0 7px rgba(212,175,55,.65),0 10px 34px rgba(212,175,55,.5);animation:czPulse 2.4s ease-in-out infinite}',
+        '.cz-kick{font-size:12px;letter-spacing:3px;color:#f5d76e;font-weight:800}',
+        '.cz-sub{font-size:12px;color:#9fb3d9;margin-top:3px}',
+        '.cz-pill{display:inline-block;margin-top:10px;padding:3px 14px;border-radius:999px;border:1px solid rgba(212,175,55,.55);color:#fde68a;font-size:12px;background:rgba(212,175,55,.1)}',
+        '.cz-spark{position:absolute;width:6px;height:6px;border-radius:50%;background:#fde68a;opacity:0;animation:czSpark 3s ease-in-out infinite}',
+        '.cz-body{flex:1 1 auto;overflow-y:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior:contain;padding:6px 20px 10px}',
+        '.cz-title{font-size:21px;font-weight:900;line-height:1.6;text-align:center;color:#fff3b0;text-shadow:0 2px 18px rgba(212,175,55,.45);animation:czRise .6s .25s both}',
+        '.cz-div{text-align:center;color:#d4af37;margin:6px 0 10px;letter-spacing:8px;font-size:10px;animation:czRise .6s .35s both}',
+        '.cz-paper{white-space:pre-wrap;word-break:break-word;line-height:2.05;font-size:15px;color:#e8eefc;background:rgba(255,255,255,.045);border:1px solid rgba(212,175,55,.22);border-radius:14px;padding:14px 16px;animation:czRise .6s .45s both}',
+        '.cz-foot{flex:0 0 auto;padding:12px 20px calc(18px + env(safe-area-inset-bottom,0px));background:linear-gradient(0deg,rgba(6,12,28,.9),transparent)}',
+        '.cz-sign{text-align:center;font-size:12px;color:#9fb3d9;margin-bottom:10px;line-height:1.8}',
+        '.cz-sign b{color:#fde68a;font-size:13px}',
+        '.cz-btn{width:100%;border:0;border-radius:14px;padding:14px;font-size:16px;font-weight:900;font-family:inherit;color:#1a1204;background:linear-gradient(135deg,#fde68a,#d4af37 55%,#f5c542);box-shadow:0 8px 24px rgba(212,175,55,.4);cursor:pointer}',
+        '.cz-btn:active{transform:scale(.98)}',
+        '@keyframes czFade{from{opacity:0}to{opacity:1}}',
+        '@keyframes czPop{0%{opacity:0;transform:scale(.82) translateY(30px)}100%{opacity:1;transform:none}}',
+        '@keyframes czPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}',
+        '@keyframes czSheen{from{background-position:0 0}to{background-position:300% 0}}',
+        '@keyframes czRise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}',
+        '@keyframes czSpark{0%,100%{opacity:0;transform:scale(.4)}50%{opacity:.9;transform:scale(1.2)}}',
+        '.fx-ov{position:fixed;inset:0;z-index:100001;display:flex;align-items:flex-end;justify-content:center;background:rgba(3,8,20,.62);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);animation:fxFade .2s ease}',
+        '.fx-sheet{width:100%;max-width:440px;max-height:92vh;display:flex;flex-direction:column;background:linear-gradient(170deg,#0e2145,#08142b);border-radius:22px 22px 0 0;border:1px solid rgba(148,163,184,.2);border-bottom:none;box-shadow:0 -20px 60px rgba(0,0,0,.55);animation:fxUp .28s cubic-bezier(.2,.9,.3,1);overflow:hidden;direction:rtl}',
+        '@media(min-width:600px){.fx-ov{align-items:center;padding:16px}.fx-sheet{border-radius:22px;border-bottom:1px solid rgba(148,163,184,.2)}}',
+        '.fx-bar{height:4px;flex:0 0 auto;background:linear-gradient(90deg,var(--fx,#3b82f6),transparent)}',
+        '.fx-head{display:flex;align-items:center;gap:12px;padding:16px 18px 6px}',
+        '.fx-ico{width:46px;height:46px;flex:0 0 auto;border-radius:15px;display:flex;align-items:center;justify-content:center;font-size:22px;background:rgba(255,255,255,.07);border:1px solid var(--fx,#3b82f6);box-shadow:0 0 22px -6px var(--fx,#3b82f6)}',
+        '.fx-hb{flex:1 1 auto;min-width:0}',
+        '.fx-title{font-size:16px;font-weight:800;line-height:1.6;color:#f1f5ff;word-break:break-word}',
+        '.fx-hint{font-size:12px;color:#9fb3d9;margin-top:2px}',
+        '.fx-tag{flex:0 0 auto;font-size:11px;padding:3px 10px;border-radius:999px;background:rgba(148,163,184,.16);color:#cbd5e1}',
+        '.fx-tag.req{background:rgba(239,68,68,.16);color:#fca5a5}',
+        '.fx-body{padding:10px 18px 4px;overflow-y:auto;-webkit-overflow-scrolling:touch}',
+        '.fx-chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}',
+        '.fx-chip{padding:8px 13px;border-radius:999px;border:1px solid rgba(148,163,184,.28);background:rgba(255,255,255,.045);color:#dbe7ff;font-size:13px;cursor:pointer;font-family:inherit}',
+        '.fx-chip.on{background:var(--fx,#3b82f6);border-color:transparent;color:#fff;font-weight:700}',
+        '.fx-field{width:100%;box-sizing:border-box;background:rgba(0,0,0,.3);border:1px solid rgba(148,163,184,.28);border-radius:14px;color:#fff;padding:13px 14px;font-size:16px;font-family:inherit;resize:none;margin:0}',
+        '.fx-field:focus{outline:none;border-color:var(--fx,#3b82f6);box-shadow:0 0 0 3px rgba(59,130,246,.18)}',
+        '.fx-num{display:flex;gap:10px;align-items:stretch}',
+        '.fx-num .fx-field{text-align:center;font-size:22px;font-weight:800}',
+        '.fx-step{width:54px;flex:0 0 auto;border-radius:14px;border:1px solid rgba(148,163,184,.3);background:rgba(255,255,255,.06);color:#fff;font-size:24px;cursor:pointer;font-family:inherit}',
+        '.fx-msg{font-size:15px;line-height:1.9;color:#e5ecff;white-space:pre-wrap;padding-bottom:6px}',
+        '.fx-act{display:flex;gap:10px;padding:14px 18px calc(18px + env(safe-area-inset-bottom,0px))}',
+        '.fx-ok{flex:1.4;border:0;border-radius:14px;padding:13px;font-size:15px;font-weight:800;color:#fff;font-family:inherit;cursor:pointer;background:linear-gradient(135deg,var(--fx,#3b82f6),#1d4ed8);box-shadow:0 8px 22px -6px var(--fx,#3b82f6)}',
+        '.fx-ok:disabled{opacity:.4;box-shadow:none;cursor:not-allowed}',
+        '.fx-cancel{flex:1;border-radius:14px;padding:13px;font-size:15px;font-weight:700;color:#dbe7ff;font-family:inherit;cursor:pointer;background:rgba(255,255,255,.06);border:1px solid rgba(148,163,184,.25)}',
+        '@keyframes fxFade{from{opacity:0}to{opacity:1}}',
+        '@keyframes fxUp{from{opacity:0;transform:translateY(40px)}to{opacity:1;transform:none}}',
+        '.gsp-seg{display:flex;gap:6px;margin:8px 0}',
+        '.gsp-seg button{flex:1;padding:10px;border-radius:12px;border:1px solid var(--border,#334155);background:rgba(255,255,255,.05);color:#e5e7eb;font-weight:700;cursor:pointer;font-family:inherit}',
+        '.gsp-seg button.on{background:linear-gradient(135deg,#0369a1,#1d4ed8);border-color:transparent;color:#fff}',
+        '.gsp-seg button.add.on{background:linear-gradient(135deg,#15803d,#22c55e)}',
+        '.gsp-seg button.sub.on{background:linear-gradient(135deg,#b91c1c,#ef4444)}'
+    ].join('');
+    var s = document.createElement('style'); s.id = 'tgo-css'; s.textContent = c;
+    document.head.appendChild(s);
+}
+var FXL = { n: 0, prev: '' };
+function fxLock() { if (FXL.n++ === 0) { FXL.prev = document.body.style.overflow; document.body.style.overflow = 'hidden'; } }
+function fxUnlock() { if (--FXL.n <= 0) { FXL.n = 0; document.body.style.overflow = FXL.prev || ''; } }
+var FX_CHIPS = {
+    reject: ['بيانات ناقصة', 'الصورة غير واضحة', 'مخالف للأنظمة', 'مكرر', 'غير مستوفي الشروط'],
+    promo: ['أداء متميز', 'التزام عالي بالدوام', 'قرار القيادة', 'نقص في الالتزام', 'مخالفات متكررة'],
+    points: ['جهد مميز', 'مكافأة', 'مخالفة', 'تصحيح خطأ']
+};
+function fxKind(m) {
+    if (/عدد النقاط|عدد /.test(m)) return 'num';
+    if (/رفض|إلغاء/.test(m)) return 'reject';
+    if (/ترقية|تنزيل/.test(m)) return 'promo';
+    if (/نقاط/.test(m)) return 'points';
+    return 'text';
+}
+function _fmOpen(msg, opts) {
+    return new Promise(function (resolve) {
+        tgoCss();
+        var old = document.getElementById('fx-ov'); if (old) { old.remove(); fxUnlock(); }
+        opts = opts || {};
+        var raw = String(msg == null ? '' : msg), isP = !!opts.isPrompt;
+        var optional = /اختياري/.test(raw), hint = '';
+        var clean = raw.replace(/\(([^)]*)\)/g, function (m0, g) { if (/اختياري/.test(g)) return ''; hint = hint ? hint + ' • ' + g : g; return ''; }).replace(/\s*[:：]\s*$/, '').replace(/ {2,}/g, ' ').trim();
+        var kind = isP ? fxKind(raw) : (/حذف|إزالة|مسح|إنهاء|إغلاق|حظر|طرد|سحب/.test(raw) ? 'danger' : 'confirm');
+        var meta = { reject: ['🚫', '#ef4444'], promo: ['🎖️', '#22c55e'], points: ['⭐', '#f59e0b'], num: ['🔢', '#38bdf8'], text: ['✍️', '#3b82f6'], danger: ['⚠️', '#ef4444'], confirm: ['❓', '#3b82f6'] }[kind];
+        var ov = fnEl('div', 'fx-ov'); ov.id = 'fx-ov'; ov.style.setProperty('--fx', meta[1]);
+        var sh = fnEl('div', 'fx-sheet'); ov.appendChild(sh);
+        sh.appendChild(fnEl('div', 'fx-bar'));
+        var head = fnEl('div', 'fx-head');
+        head.appendChild(fnEl('div', 'fx-ico', meta[0]));
+        var hb = fnEl('div', 'fx-hb');
+        hb.appendChild(fnEl('div', 'fx-title', isP ? (clean || raw) : (opts.title || 'تأكيد الإجراء')));
+        if (isP && hint) hb.appendChild(fnEl('div', 'fx-hint', hint));
+        head.appendChild(hb);
+        if (isP) head.appendChild(fnEl('span', optional ? 'fx-tag' : 'fx-tag req', optional ? 'اختياري' : 'مطلوب'));
+        sh.appendChild(head);
+        var body = fnEl('div', 'fx-body'); sh.appendChild(body);
+        var fld = null, chipEls = [];
+        if (!isP) body.appendChild(fnEl('div', 'fx-msg', raw));
+        else {
+            var list = FX_CHIPS[kind];
+            if (list) {
+                var cw = fnEl('div', 'fx-chips');
+                list.forEach(function (txt) {
+                    var b = fnEl('button', 'fx-chip', txt); b.type = 'button';
+                    b.onclick = function () {
+                        var v = fld.value.trim();
+                        if (v.indexOf(txt) > -1) v = v.split('،').map(function (x) { return x.trim(); }).filter(function (x) { return x && x !== txt; }).join('، ');
+                        else v = v ? v + '، ' + txt : txt;
+                        fld.value = v; sync();
+                    };
+                    chipEls.push([b, txt]); cw.appendChild(b);
+                });
+                body.appendChild(cw);
+            }
+            if (kind === 'num') {
+                var nw = fnEl('div', 'fx-num');
+                var minus = fnEl('button', 'fx-step', '−'), plus = fnEl('button', 'fx-step', '+');
+                minus.type = 'button'; plus.type = 'button';
+                fld = document.createElement('input'); fld.type = 'number'; fld.inputMode = 'numeric'; fld.min = '0';
+                minus.onclick = function () { fld.value = String(Math.max(0, (parseInt(fld.value, 10) || 0) - 1)); sync(); };
+                plus.onclick = function () { fld.value = String((parseInt(fld.value, 10) || 0) + 1); sync(); };
+                fld.className = 'fx-field';
+                nw.appendChild(plus); nw.appendChild(fld); nw.appendChild(minus); body.appendChild(nw);
+            } else {
+                var single = /اسم|عنوان/.test(raw) && !/سبب|ملاحظ|نص/.test(raw);
+                if (single) { fld = document.createElement('input'); fld.type = 'text'; fld.maxLength = 120; }
+                else { fld = document.createElement('textarea'); fld.rows = 3; fld.maxLength = 500; }
+                fld.className = 'fx-field'; body.appendChild(fld);
+            }
+            fld.value = opts.defaultValue != null ? String(opts.defaultValue) : '';
+            fld.addEventListener('input', sync);
+        }
+        var act = fnEl('div', 'fx-act');
+        var ok = fnEl('button', 'fx-ok', opts.okText || 'تأكيد'); ok.type = 'button';
+        var cancel = fnEl('button', 'fx-cancel', 'إلغاء'); cancel.type = 'button';
+        act.appendChild(ok); act.appendChild(cancel); sh.appendChild(act);
+        function valid() {
+            if (!isP) return true;
+            var v = fld.value.trim();
+            if (kind === 'num') return v !== '' && !isNaN(Number(v)) && Number(v) >= 0;
+            return optional || v.length > 0;
+        }
+        function sync() {
+            ok.disabled = !valid();
+            chipEls.forEach(function (c) { c[0].className = fld.value.indexOf(c[1]) > -1 ? 'fx-chip on' : 'fx-chip'; });
+        }
+        function done(v) {
+            document.removeEventListener('keydown', onKey, true);
+            ov.remove(); fxUnlock(); resolve(v);
+        }
+        function accept() { if (!valid()) return; done(isP ? fld.value.trim() : true); }
+        function dismiss() { done(isP ? null : false); }
+        function onKey(e) {
+            if (e.key === 'Escape') { e.preventDefault(); dismiss(); }
+            else if (e.key === 'Enter' && (!isP || fld.tagName !== 'TEXTAREA' || e.ctrlKey || e.metaKey)) { e.preventDefault(); accept(); }
+        }
+        ok.onclick = accept; cancel.onclick = dismiss;
+        ov.addEventListener('click', function (e) { if (e.target === ov) dismiss(); });
+        document.addEventListener('keydown', onKey, true);
+        document.body.appendChild(ov); fxLock(); sync();
+        setTimeout(function () { try { if (fld) { fld.focus(); if (kind === 'num') fld.select(); } else ok.focus(); } catch (e) { } }, 80);
+    });
+}
+function promptModal(msg, defaultValue) {
+    return _fmOpen(msg, { isPrompt: true, defaultValue: defaultValue, okText: 'تأكيد' });
+}
+function confirmModal(msg) {
+    return _fmOpen(msg, { isPrompt: false, okText: 'متأكد' });
+}
+
+var CZ = { q: [], open: false };
+function fnCircular(n) {
+    CZ.q.push(n);
+    if (!CZ.open) czNext();
+}
+function czChime() {
+    try {
+        var c = fnCtx(); if (!c || c.state !== 'running') return;
+        var now = c.currentTime;
+        [[523.25, 0], [659.25, 0.16], [783.99, 0.32], [1046.5, 0.5]].forEach(function (nt) {
+            var o = c.createOscillator(), g = c.createGain();
+            o.type = 'sine'; o.frequency.value = nt[0];
+            g.gain.setValueAtTime(0.0001, now + nt[1]);
+            g.gain.exponentialRampToValueAtTime(0.18, now + nt[1] + 0.03);
+            g.gain.exponentialRampToValueAtTime(0.0001, now + nt[1] + 0.55);
+            o.connect(g); g.connect(c.destination); o.start(now + nt[1]); o.stop(now + nt[1] + 0.6);
+        });
+    } catch (e) { }
+}
+function czNext() {
+    var n = CZ.q.shift();
+    if (!n) { CZ.open = false; return; }
+    CZ.open = true; tgoCss();
+    var m = n.meta || {};
+    var ov = fnEl('div', 'cz-ov'), box = fnEl('div', 'cz-box');
+    var top = fnEl('div', 'cz-top');
+    [[12, 18, 0], [86, 26, .7], [22, 70, 1.4], [78, 64, 2.1], [50, 8, 1.1]].forEach(function (s) {
+        var sp = fnEl('i', 'cz-spark'); sp.style.left = s[0] + '%'; sp.style.top = s[1] + '%'; sp.style.animationDelay = s[2] + 's'; top.appendChild(sp);
+    });
+    top.appendChild(fnEl('div', 'cz-crest', '📢'));
+    top.appendChild(fnEl('div', 'cz-kick', 'تعميم رسمي عاجل'));
+    top.appendChild(fnEl('div', 'cz-sub', 'الإدارة العامة للأمن العام'));
+    if (m.no) top.appendChild(fnEl('div', 'cz-pill', 'رقم ' + m.no));
+    box.appendChild(top);
+    var body = fnEl('div', 'cz-body');
+    body.appendChild(fnEl('div', 'cz-title', m.title || n.body || 'تعميم جديد'));
+    body.appendChild(fnEl('div', 'cz-div', '◆ ◆ ◆'));
+    body.appendChild(fnEl('div', 'cz-paper', m.body || n.body || ''));
+    box.appendChild(body);
+    var foot = fnEl('div', 'cz-foot');
+    var sign = fnEl('div', 'cz-sign');
+    sign.appendChild(fnEl('b', null, 'قائد الأمن العام'));
+    sign.appendChild(document.createElement('br'));
+    sign.appendChild(document.createTextNode((m.from ? m.from + ' • ' : '') + tgDate(m.at || n.createdAt)));
+    foot.appendChild(sign);
+    var btn = fnEl('button', 'cz-btn', '✅ اطلعت على التعميم'); btn.type = 'button';
+    foot.appendChild(btn); box.appendChild(foot); ov.appendChild(box);
+    document.body.appendChild(ov); fxLock();
+    fnVib([60, 50, 60]); czChime();
+    btn.onclick = function () {
+        btn.disabled = true;
+        fnRead([n.id]);
+        if (m.id) { try { api('/api/tg/decisions/' + m.id + '/read', { method: 'POST', body: '{}', noLock: true }).catch(function () { }); } catch (e) { } }
+        ov.classList.add('out');
+        setTimeout(function () { ov.remove(); fxUnlock(); czNext(); }, 260);
+    };
+    try { btn.focus(); } catch (e) { }
+}
+
+function tgDashBtn() {
+    tgoCss();
+    var m = (ME && ME.tg) ? ME.tg : {};
+    var n = (m.unread || 0) + (m.unreadDec || 0) + (m.hcPending || 0);
+    return '<button class="btn sm tgo-dash" onclick="renderTgPage()">✉️ البرقيات' + (n ? '<span class="tgo-dash-badge">' + n + '</span>' : '') + '</button>';
+}
+function tgOvOpen() {
+    tgoCss();
+    var ov = document.getElementById('tg-ov');
+    if (ov) return ov;
+    ov = document.createElement('div'); ov.id = 'tg-ov';
+    ov.innerHTML = '<div class="tgo-sheet"><div class="tgo-head"><div class="tgo-seal">✉️</div><div><div class="tgo-ttl">مكتب البرقيات الرسمية</div><div class="tgo-sub">الإدارة العامة للأمن العام</div></div><button class="tgo-x" onclick="tgOvClose()" aria-label="إغلاق">✕</button></div><div id="tg-ov-main"></div></div>';
+    ov.addEventListener('click', function (e) { if (e.target === ov) tgOvClose(); });
+    document.body.appendChild(ov); fxLock();
+    return ov;
+}
+function tgOvClose() {
+    var ov = document.getElementById('tg-ov');
+    if (ov) { ov.remove(); fxUnlock(); }
+    tvReset();
+    try { if (typeof refreshMe === 'function') refreshMe().then(function () { try { buildNav(); } catch (e) { } }); } catch (e) { }
+}
+async function renderTgPage(tab) {
+    tgCss(); tvReset(); tgOvOpen();
+    document.getElementById('tg-ov-main').innerHTML = '<div id="tg-tabs" class="tg-tabs"></div><div id="tg-body"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
+    try { TGS.me = await api('/api/tg/me', { noLock: true }); } catch (e) { return tgErr(e); }
+    var t = tgTabsList();
+    TGS.tab = (tab && t.some(function (x) { return x[0] === tab; })) ? tab : t[0][0];
+    tgPaintTabs(); tgLoad();
+}
+async function tgOpen(id, role) {
+    tgCss(); tvReset();
+    if (role === 'gs') {
+        TGS.back = "renderGsPanel('tg')";
+        document.getElementById('app').innerHTML = '<div class="card row"><h2>📨 برقية</h2><button class="btn gray sm" onclick="renderGsPanel(\'tg\')">رجوع</button></div><div id="tg-d"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
+    } else {
+        var tab = role === 'hc' ? 'hcin' : 'mine';
+        tgOvOpen();
+        document.getElementById('tg-ov-main').innerHTML = '<button class="tgo-back" onclick="renderTgPage(\'' + tab + '\')">‹ رجوع للقائمة</button><div id="tg-d"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
+    }
+    tgDetail(id);
+}
+
+var GSP = { meta: null, filter: 'pending', found: [], pick: null, kind: 'points', dir: 'add' };
+function gsPrCard(r) {
+    var col = r.status === 'approved' ? '#22c55e' : r.status === 'rejected' ? '#ef4444' : '#f59e0b';
+    var lab = r.status === 'approved' ? '✅ معتمد' : r.status === 'rejected' ? '❌ مرفوض' : '⏳ بانتظار الاعتماد';
+    var what = r.kind === 'rank'
+        ? (r.up ? '🎖️ ترقية' : '⬇️ تنزيل') + ' إلى <b>' + spEsc(r.toRank) + '</b>'
+        : (r.delta >= 0 ? '➕ إضافة' : '➖ خصم') + ' <b>' + Math.abs(r.delta) + '</b> نقطة';
+    var h = '<div class="card" style="margin:0 0 8px;border-right:4px solid ' + col + ';">' +
+        '<div class="row"><b>#' + r.no + ' — ' + spEsc(r.targetName) + '</b><span class="tg-pill" style="background:' + col + '33;color:' + col + ';">' + lab + '</span></div>' +
+        '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' + spEsc(r.targetRank || '-') + ' • ' + spEsc(r.targetUnit || '-') + ' • ' + spEsc(r.targetSector || '-') + '</div>' +
+        '<div style="margin-top:8px;font-size:14px;">' + what + '</div>' +
+        '<div style="font-size:13px;margin-top:6px;white-space:pre-wrap;">📝 ' + spEsc(r.reason) + '</div>' +
+        '<div style="font-size:11px;color:var(--muted);margin-top:6px;">رفعه: ' + spEsc(r.byName) + ' (' + spEsc(r.byRole) + ') • ' + tgDate(r.createdAt) + '</div>';
+    if (r.status !== 'pending' && r.decidedByName) h += '<div style="font-size:11px;color:var(--muted);">' + (r.status === 'approved' ? 'اعتمده' : 'رفضه') + ': ' + spEsc(r.decidedByName) + ' • ' + tgDate(r.decidedAt) + '</div>';
+    if (r.status === 'rejected' && r.rejectReason) h += '<div style="font-size:12px;color:#fca5a5;margin-top:4px;">سبب الرفض: ' + spEsc(r.rejectReason) + '</div>';
+    if (r.status === 'pending') {
+        var b = '';
+        if (GSP.meta && GSP.meta.canApprove) b += '<button class="btn sm" data-id="' + r.id + '" onclick="gsPrDecide(this.dataset.id, true)">✅ اعتماد</button><button class="btn danger sm" data-id="' + r.id + '" onclick="gsPrDecide(this.dataset.id, false)">❌ رفض</button>';
+        if (r.mine) b += '<button class="btn gray sm" data-id="' + r.id + '" onclick="gsPrCancel(this.dataset.id)">🗑️ سحب الطلب</button>';
+        if (b) h += '<div class="row" style="gap:6px;margin-top:8px;justify-content:flex-start;flex-wrap:wrap;">' + b + '</div>';
+    }
+    return h + '</div>';
+}
+async function gsPr(filter) {
+    if (filter !== undefined) GSP.filter = filter;
+    try {
+        if (!GSP.meta) GSP.meta = await api('/api/gs/pr/meta', { noLock: true });
+        var r = await api('/api/gs/pr/list?status=' + encodeURIComponent(GSP.filter || ''), { noLock: true });
+        var chips = [['pending', '⏳ بانتظار الاعتماد'], ['approved', '✅ معتمدة'], ['rejected', '❌ مرفوضة'], ['', 'الكل']].map(function (c) {
+            return '<button class="tg-tab' + (c[0] === (GSP.filter || '') ? ' on' : '') + '" data-f="' + c[0] + '" onclick="gsPr(this.dataset.f)">' + c[1] + (c[0] === 'pending' && r.pending ? ' (' + r.pending + ')' : '') + '</button>';
+        }).join('');
+        var head = '<div class="card row"><b>⭐ طلبات النقاط والرتب</b>' + (GSP.meta.canSubmit ? '<button class="btn sm" onclick="gsPrForm()">➕ طلب جديد</button>' : '') + '</div>';
+        var note = GSP.meta.canApprove ? '' : '<div class="card" style="font-size:12px;color:var(--muted);">طلباتك تنرسل لقائد الأمن العام أو نائبه للاعتماد، وتنفّذ بعد موافقتهم.</div>';
+        tgBody(head + note + '<div class="tg-tabs">' + chips + '</div>' + ((r.list || []).map(gsPrCard).join('') || '<div class="card center" style="color:var(--muted);">لا توجد طلبات</div>'));
+    } catch (e) { tgErr(e); }
+}
+async function gsPrDecide(id, approve) {
+    var reason = '';
+    if (approve) { if (!(await confirmModal('متأكد تعتمد هذا الطلب؟ راح ينفّذ مباشرة.'))) return; }
+    else { reason = await promptModal('اكتب سبب الرفض:'); if (!reason) return; }
+    try {
+        await api('/api/gs/pr/' + id + '/decide', { method: 'POST', body: JSON.stringify({ approve: approve, reason: reason }) });
+        toast(approve ? '✅ تم الاعتماد والتنفيذ' : 'تم رفض الطلب'); gsPr();
+    } catch (e) { toast(e.message); }
+}
+async function gsPrCancel(id) {
+    if (!(await confirmModal('متأكد تبي تسحب هذا الطلب؟'))) return;
+    try { await api('/api/gs/pr/' + id + '/cancel', { method: 'POST', body: '{}' }); toast('تم سحب الطلب'); gsPr(); }
+    catch (e) { toast(e.message); }
+}
+async function gsPrForm() {
+    try { if (!GSP.meta) GSP.meta = await api('/api/gs/pr/meta', { noLock: true }); } catch (e) { return toast(e.message); }
+    GSP.pick = null; GSP.kind = 'points'; GSP.dir = 'add'; GSP.found = [];
+    var ranks = GSP.meta.ranks.map(function (r) { return [r, r]; });
+    mdModal('<h3>⭐ طلب جديد</h3>' +
+        '<div class="gsp-seg"><button id="gsp-k-points" class="on" onclick="gsPrKind(\'points\')">⭐ نقاط</button><button id="gsp-k-rank" onclick="gsPrKind(\'rank\')">🎖️ ترقية / تنزيل رتبة</button></div>' +
+        '<label>الفرد</label><input id="gsp-q" placeholder="🔍 ابحث بالاسم / اليونت" oninput="gsPrFind(this.value)"><div id="gsp-res"></div><div id="gsp-picked" style="font-size:13px;margin:6px 0;color:#4ade80;"></div>' +
+        '<div id="gsp-sec-points"><label>النوع والعدد</label><div class="gsp-seg"><button id="gsp-d-add" class="add on" onclick="gsPrDir(\'add\')">➕ زيادة</button><button id="gsp-d-sub" class="sub" onclick="gsPrDir(\'sub\')">➖ خصم</button></div><input id="gsp-amt" type="number" inputmode="numeric" min="1" max="500" placeholder="عدد النقاط"></div>' +
+        '<div id="gsp-sec-rank" style="display:none;"><label>الرتبة الجديدة</label>' + csHtml('gsp-rank', ranks, ranks[0][0]) + '</div>' +
+        '<label>السبب</label><textarea id="gsp-reason" rows="3" maxlength="500" placeholder="اكتب سبب الطلب"></textarea>' +
+        '<div style="font-size:12px;color:var(--muted);margin:6px 0;">' + (GSP.meta.canApprove ? 'بصفتك قيادة، الطلب ينفّذ مباشرة.' : 'الطلب ينرسل لقائد الأمن العام أو نائبه، وينفّذ بعد اعتمادهم.') + '</div>' +
+        '<div class="row" style="gap:8px;"><button class="btn" onclick="gsPrSubmit()">' + (GSP.meta.canApprove ? '✅ تنفيذ' : '📤 رفع للاعتماد') + '</button><button class="btn gray" onclick="mdModalClose()">إلغاء</button></div>');
+}
+function gsPrKind(k) {
+    GSP.kind = k;
+    var a = document.getElementById('gsp-k-points'), b = document.getElementById('gsp-k-rank');
+    if (a) a.className = k === 'points' ? 'on' : ''; if (b) b.className = k === 'rank' ? 'on' : '';
+    var sp = document.getElementById('gsp-sec-points'), sr = document.getElementById('gsp-sec-rank');
+    if (sp) sp.style.display = k === 'points' ? 'block' : 'none';
+    if (sr) sr.style.display = k === 'rank' ? 'block' : 'none';
+}
+function gsPrDir(d) {
+    GSP.dir = d;
+    var a = document.getElementById('gsp-d-add'), b = document.getElementById('gsp-d-sub');
+    if (a) a.className = d === 'add' ? 'add on' : 'add'; if (b) b.className = d === 'sub' ? 'sub on' : 'sub';
+}
+var gsPrTimer = null;
+function gsPrFind(q) {
+    clearTimeout(gsPrTimer);
+    gsPrTimer = setTimeout(async function () {
+        var box = document.getElementById('gsp-res'); if (!box) return;
+        if (!q.trim()) { box.innerHTML = ''; return; }
+        try {
+            var r = await api('/api/gs/people?q=' + encodeURIComponent(q), { noLock: true });
+            GSP.found = r.list || [];
+            box.innerHTML = GSP.found.map(function (p, i) {
+                return '<div class="row" style="padding:5px 0;"><span style="font-size:13px;">' + spEsc(p.name) + ' <span style="color:var(--muted);font-size:11px;">' + spEsc(p.rank || '') + ' • ' + spEsc(p.unit || '-') + ' • ' + p.points + ' نقطة</span></span><button class="btn sm" data-i="' + i + '" onclick="gsPrPick(this.dataset.i)">اختيار</button></div>';
+            }).join('') || '<div style="font-size:12px;color:var(--muted);">لا نتائج</div>';
+        } catch (e) { box.innerHTML = ''; }
+    }, 350);
+}
+function gsPrPick(i) {
+    var p = GSP.found[parseInt(i, 10)]; if (!p) return;
+    GSP.pick = p;
+    var el = document.getElementById('gsp-picked'); if (el) el.textContent = '✅ المحدد: ' + p.name + ' — ' + (p.rank || '-') + ' — ' + p.points + ' نقطة';
+    var box = document.getElementById('gsp-res'); if (box) box.innerHTML = '';
+    var ranks = GSP.meta.ranks, idx = ranks.indexOf(p.rank);
+    csSet('gsp-rank', ranks[Math.min(idx + 1, ranks.length - 1)]);
+}
+async function gsPrSubmit() {
+    if (!GSP.pick) return toast('اختر الفرد');
+    var reason = (document.getElementById('gsp-reason').value || '').trim();
+    if (reason.length < 3) return toast('اكتب السبب');
+    var payload = { kind: GSP.kind, targetUid: GSP.pick.id, reason: reason };
+    if (GSP.kind === 'points') {
+        var amt = parseInt(document.getElementById('gsp-amt').value, 10);
+        if (!amt || amt < 1) return toast('اكتب عدد النقاط');
+        payload.delta = GSP.dir === 'sub' ? -amt : amt;
+    } else {
+        payload.toRank = document.getElementById('gsp-rank').value;
+        if (payload.toRank === GSP.pick.rank) return toast('هذي رتبته الحالية');
+    }
+    try {
+        var r = await api('/api/gs/pr/submit', { method: 'POST', body: JSON.stringify(payload) });
+        mdModalClose();
+        toast(r.applied ? '✅ تم التنفيذ' : '📤 انرسل للاعتماد برقم ' + r.no);
+        GSS.tab = 'pr'; gsPaintTabs(); gsPr('pending');
+    } catch (e) { toast(e.message); }
+}
+
+try { tgoCss(); } catch (e) { }
 
 `;
 
