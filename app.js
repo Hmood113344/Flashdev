@@ -853,6 +853,13 @@ const SettingsSchema = new mongoose.Schema({
             attendanceOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
             violationsOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
         },
+        media: {
+            commanderId: { type: String, default: null }, commanderName: { type: String, default: null },
+            deputyId: { type: String, default: null }, deputyName: { type: String, default: null },
+            personnelOfficerId: { type: String, default: null }, personnelOfficerName: { type: String, default: null },
+            attendanceOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
+            violationsOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
+        },
     },
     mpLeadership: {
         commanderId: { type: String, default: null }, commanderName: { type: String, default: null },
@@ -862,6 +869,11 @@ const SettingsSchema = new mongoose.Schema({
         violationsOfficers: { type: [{ _id: false, id: String, name: String }], default: [] },
     },
     highCommand: { type: [{ id: String, name: String }], default: [] },
+    generalSecurity: {
+        commanderId: { type: String, default: null }, commanderName: { type: String, default: null },
+        deputyId: { type: String, default: null }, deputyName: { type: String, default: null },
+        members: { type: [{ _id: false, id: String, name: String }], default: [] },
+    },
     violationsOfficers: { type: [{ id: String, name: String }], default: [] },
     violationsOfficerId: { type: String, default: null },
     violationsOfficerName: { type: String, default: null },
@@ -869,6 +881,14 @@ const SettingsSchema = new mongoose.Schema({
     notesChannelId: String,
     warningPenalties: { type: Array, default: [] },
     leaveBalanceDefault: { type: Number, default: 10 },
+    leaveRenewAmount: { type: Number, default: 10 },
+    leaveAutoRenew: {
+        enabled: { type: Boolean, default: false },
+        unit: { type: String, default: "months" },
+        every: { type: Number, default: 1 },
+        nextAt: { type: Date, default: null },
+        lastAt: { type: Date, default: null },
+    },
     lockSavedLogin: { type: Boolean, default: false },
     officersLocked: { type: Boolean, default: false },
     officerTrainers: { type: [String], default: [] },
@@ -1018,33 +1038,44 @@ async function sweepExpiredLeaves() {
 setInterval(() => { sweepExpiredLeaves().catch(() => {}); }, 5 * 60 * 1000);
 setTimeout(() => { sweepExpiredLeaves().catch(() => {}); }, 20000);
 
-// ── تجديد رصيد الإجازات شهرياً: أول كل شهر الساعة 12 بالليل بتوقيت مكة المكرمة (Asia/Riyadh) ──
-// يرجّع رصيد الكل للرصيد الافتراضي (settings.leaveBalanceDefault = 10 يوم). يتسجّل الشهر في الجدول عشان ما يتكرر.
-const LeaveRenewRun = mongoose.model("LeaveRenewRun", new mongoose.Schema({
-    monthKey: { type: String, unique: true }, at: { type: Date, default: Date.now },
-    seeded: { type: Boolean, default: false }, count: { type: Number, default: 0 }, balance: { type: Number, default: 0 },
-}));
-function makkahMonthKey() {
-    const p = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Riyadh", year: "numeric", month: "2-digit" }).formatToParts(new Date());
-    return (p.find(x => x.type === "year") || {}).value + "-" + (p.find(x => x.type === "month") || {}).value;
+// ── نظام تجديد رصيد الإجازات (يدوي + تلقائي) ──
+// التجديد = زيادة على الرصيد الحالي مهما كان (رصيده 5 + 10 = 15) وليس تصفير.
+// المقدار settings.leaveRenewAmount (الافتراضي 10). التلقائي كل X يوم أو X شهر حسب settings.leaveAutoRenew.
+function leaveRenewAmountOf(settings) {
+    const a = parseInt(settings && settings.leaveRenewAmount, 10);
+    if (Number.isFinite(a) && a > 0) return a;
+    const d = parseInt(settings && settings.leaveBalanceDefault, 10);
+    return Number.isFinite(d) && d > 0 ? d : CONFIG.DEFAULT_LEAVE_BALANCE;
 }
-async function renewLeaveBalancesTick() {
-    const monthKey = makkahMonthKey();
-    if (await LeaveRenewRun.exists({ monthKey })) return;
-    // أول تشغيل للنظام: نسجّل الشهر الحالي بدون تجديد (عشان ما يتصفّر الرصيد في نص الشهر) — أول تجديد فعلي مع بداية الشهر الجاي
-    const first = !(await LeaveRenewRun.exists({}));
-    try { await LeaveRenewRun.create({ monthKey, seeded: first }); } catch (e) { return; } // unique = ما يتكرر حتى لو في أكثر من نسخة شغالة
-    if (first) { console.log("🌴 نظام تجديد الإجازات الشهري شغال — أول تجديد مع بداية الشهر الجاي (" + monthKey + " تم تسجيله بدون تجديد)"); return; }
-    const settings = await getSettings();
-    const bal = settings.leaveBalanceDefault ?? CONFIG.DEFAULT_LEAVE_BALANCE;
-    const r = await Personnel.updateMany({}, { $set: { leaveBalance: bal } });
-    const count = r.matchedCount ?? r.n ?? 0;
-    await LeaveRenewRun.updateOne({ monthKey }, { $set: { count, balance: bal } });
-    await logEvent({ action: "تجديد رصيد الإجازات الشهري", actorId: "system", actorTag: "النظام", details: "شهر " + monthKey + " — رجع رصيد " + count + " عسكري إلى " + bal + " يوم" });
-    console.log("🌴 تجديد رصيد الإجازات (" + monthKey + "): " + count + " → " + bal + " يوم");
+async function applyLeaveRenew(filter, amount) {
+    const f = filter || {};
+    const r1 = await Personnel.updateMany(Object.assign({}, f, { leaveBalance: { $type: "number" } }), { $inc: { leaveBalance: amount } });
+    const r2 = await Personnel.updateMany(Object.assign({}, f, { leaveBalance: { $not: { $type: "number" } } }), { $set: { leaveBalance: CONFIG.DEFAULT_LEAVE_BALANCE + amount } });
+    return (r1.matchedCount ?? r1.n ?? 0) + (r2.matchedCount ?? r2.n ?? 0);
 }
-setInterval(() => { renewLeaveBalancesTick().catch(e => console.error("❌ تجديد رصيد الإجازات:", e.message)); }, 60 * 1000);
-setTimeout(() => { renewLeaveBalancesTick().catch(() => {}); }, 30000);
+function leaveAutoNextFrom(base, unit, every) {
+    const d = new Date(base);
+    if (unit === "months") d.setUTCMonth(d.getUTCMonth() + every); else d.setUTCDate(d.getUTCDate() + every);
+    return d;
+}
+async function leaveAutoRenewTick() {
+    const s0 = await getSettings();
+    const a = s0.leaveAutoRenew || {};
+    if (!a.enabled || !a.nextAt || new Date(a.nextAt) > new Date()) return;
+    const every = Math.max(1, parseInt(a.every, 10) || 1), unit = a.unit === "months" ? "months" : "days";
+    const prevNext = new Date(a.nextAt), now = new Date();
+    let next = leaveAutoNextFrom(prevNext, unit, every);
+    while (next <= now) next = leaveAutoNextFrom(next, unit, every); // لو السيرفر كان مطفي ما نكرر التجديد على الفترات الفائتة
+    // حجز ذري: حتى لو في أكثر من نسخة شغالة يتجدد مرة وحدة
+    const claim = await Settings.updateOne({ _id: s0._id, "leaveAutoRenew.nextAt": prevNext }, { $set: { "leaveAutoRenew.nextAt": next, "leaveAutoRenew.lastAt": now } });
+    if (!(claim.modifiedCount ?? claim.nModified ?? 0)) return;
+    const amount = leaveRenewAmountOf(s0);
+    const count = await applyLeaveRenew({}, amount);
+    await logEvent({ action: "تجديد رصيد الإجازات التلقائي", actorId: "system", actorTag: "النظام", details: "زاد " + amount + " يوم على رصيد " + count + " عسكري (كل " + every + (unit === "months" ? " شهر" : " يوم") + ")" });
+    console.log("🌴 تجديد الإجازات التلقائي: +" + amount + " يوم لـ " + count + " عسكري");
+}
+setInterval(() => { leaveAutoRenewTick().catch(e => console.error("❌ تجديد رصيد الإجازات التلقائي:", e.message)); }, 60 * 1000);
+setTimeout(() => { leaveAutoRenewTick().catch(() => {}); }, 30000);
 // تسجيل حضور أثناء الإجازة => تنتهي الإجازة ويُخصم من الرصيد الأيام اللي قضاها فقط
 async function endLeaveOnAttendance(uid) {
     const leave = await LeaveRequest.findOne({ discord: uid, status: "approved" });
@@ -3018,6 +3049,8 @@ app.get("/api/me", ensureAuth, async (req, res) => {
         isHighCommand: isHighCommand(req.user.id, settings),
         cyber: meCyber,
         media: meMedia,
+        gs: gsRoleOf(req.user.id, settings),
+        tg: await tgMeBadge(req.user.id, settings),
         cyberLocked: underInvestigation.has(req.user.id),
         deviceLocked: meDevLocked,
         unassigned: meUnassigned,
@@ -4696,6 +4729,82 @@ app.post("/api/senior/personnel/:discord/update", ensureSeniorAdmin, async (req,
     res.json({ ok: true, personnel: p });
 });
 
+// ── تجديد الإجازات: إعدادات + يدوي (الكل / محددين / فرد واحد) ──
+function leaveRenewAmountFromBody(body, settings) {
+    const raw = body && body.amount;
+    if (raw === undefined || raw === null || raw === "") return leaveRenewAmountOf(settings);
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 1 || n > 365) return null;
+    return n;
+}
+app.get("/api/senior/leave-renew", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const a = s.leaveAutoRenew || {};
+    res.json({ amount: leaveRenewAmountOf(s), auto: { enabled: !!a.enabled, unit: a.unit === "days" ? "days" : "months", every: a.every || 1, nextAt: a.nextAt || null, lastAt: a.lastAt || null } });
+});
+app.post("/api/senior/leave-renew/settings", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const amount = parseInt(req.body.amount, 10);
+    if (!Number.isFinite(amount) || amount < 1 || amount > 365) return res.status(400).json({ error: "مقدار التجديد لازم يكون من 1 إلى 365 يوم" });
+    const enabled = !!req.body.enabled;
+    const unit = req.body.unit === "days" ? "days" : "months";
+    const every = parseInt(req.body.every, 10);
+    if (enabled) {
+        const max = unit === "months" ? 24 : 365;
+        if (!Number.isFinite(every) || every < 1 || every > max) return res.status(400).json({ error: unit === "months" ? "عدد الأشهر من 1 إلى 24" : "عدد الأيام من 1 إلى 365" });
+    }
+    const prev = s.leaveAutoRenew || {};
+    const changed = !prev.enabled || prev.unit !== unit || prev.every !== (enabled ? every : prev.every) || !prev.nextAt;
+    s.leaveRenewAmount = amount;
+    s.leaveAutoRenew = s.leaveAutoRenew || {};
+    s.leaveAutoRenew.enabled = enabled;
+    s.leaveAutoRenew.unit = unit;
+    if (Number.isFinite(every) && every >= 1) s.leaveAutoRenew.every = every;
+    if (enabled && changed) s.leaveAutoRenew.nextAt = leaveAutoNextFrom(new Date(), unit, s.leaveAutoRenew.every || 1);
+    if (!enabled) s.leaveAutoRenew.nextAt = null;
+    s.markModified("leaveAutoRenew");
+    await s.save();
+    await logEvent({ action: "تعديل نظام تجديد الإجازات", actorId: req.user.id, actorTag: req.user.username, details: "المقدار " + amount + " يوم — التلقائي: " + (enabled ? "كل " + s.leaveAutoRenew.every + (unit === "months" ? " شهر" : " يوم") : "متوقف") });
+    res.json({ ok: true, amount, auto: { enabled, unit, every: s.leaveAutoRenew.every, nextAt: s.leaveAutoRenew.nextAt || null, lastAt: s.leaveAutoRenew.lastAt || null } });
+});
+app.post("/api/senior/leave-renew/all", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const amount = leaveRenewAmountFromBody(req.body, s);
+    if (amount === null) return res.status(400).json({ error: "مقدار التجديد لازم يكون من 1 إلى 365 يوم" });
+    const count = await applyLeaveRenew({}, amount);
+    await logEvent({ action: "تجديد إجازات (الكل)", actorId: req.user.id, actorTag: req.user.username, details: "زاد " + amount + " يوم على رصيد " + count + " عسكري" });
+    res.json({ ok: true, count, amount });
+});
+app.post("/api/senior/leave-renew/selected", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const amount = leaveRenewAmountFromBody(req.body, s);
+    if (amount === null) return res.status(400).json({ error: "مقدار التجديد لازم يكون من 1 إلى 365 يوم" });
+    const ids = Array.from(new Set((Array.isArray(req.body.ids) ? req.body.ids : []).map(x => String(x)).filter(Boolean))).slice(0, 1000);
+    if (!ids.length) return res.status(400).json({ error: "حدد شخص واحد على الأقل" });
+    const count = await applyLeaveRenew({ discord: { $in: ids } }, amount);
+    await logEvent({ action: "تجديد إجازات (محددين)", actorId: req.user.id, actorTag: req.user.username, details: "زاد " + amount + " يوم على رصيد " + count + " عسكري محددين" });
+    res.json({ ok: true, count, amount });
+});
+app.get("/api/senior/personnel/:discord/leave-renew", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const p = await Personnel.findOne({ discord: req.params.discord }, { leaveBalance: 1, registeredName: 1, discordTag: 1 }).lean();
+    if (!p) return res.status(404).json({ error: "غير موجود" });
+    const amount = leaveRenewAmountOf(s), before = p.leaveBalance ?? CONFIG.DEFAULT_LEAVE_BALANCE;
+    res.json({ name: p.registeredName || p.discordTag || req.params.discord, before, amount, after: before + amount });
+});
+app.post("/api/senior/personnel/:discord/leave-renew", ensureSeniorAdmin, async (req, res) => {
+    const s = await getSettings();
+    const amount = leaveRenewAmountFromBody(req.body, s);
+    if (amount === null) return res.status(400).json({ error: "مقدار التجديد لازم يكون من 1 إلى 365 يوم" });
+    const p0 = await Personnel.findOne({ discord: req.params.discord }, { leaveBalance: 1 }).lean();
+    if (!p0) return res.status(404).json({ error: "غير موجود" });
+    await applyLeaveRenew({ discord: req.params.discord }, amount);
+    const p = await Personnel.findOne({ discord: req.params.discord });
+    const before = p0.leaveBalance ?? CONFIG.DEFAULT_LEAVE_BALANCE, after = p.leaveBalance ?? (before + amount);
+    await logEvent({ action: "تجديد إجازة (فرد)", discordId: p.discord, discordTag: p.discordTag, actorId: req.user.id, actorTag: req.user.username, details: "رصيد " + (p.registeredName || p.discord) + ": " + before + " ← " + after + " (+" + amount + ")" });
+    res.json({ ok: true, before, after, amount });
+});
+
 async function ensurePointsEditor(req, res, next) {
     if (!req.isAuthenticated()) return res.status(401).json({ error: "غير مسجّل دخول" });
     if (isSeniorAdmin(req.user.id)) return next();
@@ -5713,7 +5822,7 @@ app.post("/api/senior/sectors/:sector/assign", ensureSeniorAdmin, async (req, re
     const { role, discordId } = req.body;
     if (!CONFIG.SECTORS[sector]) return res.status(400).json({ error: "قطاع غير معروف" });
     if (!SECTOR_ROLE_LABELS[role]) return res.status(400).json({ error: "دور غير معروف" });
-    if ((sector === "cyber" || sector === "media") && role === "personnelOfficer") return res.status(400).json({ error: (sector === "media" ? "الهيئة الإعلامية" : "الأمن السيبراني") + " ما يكون لها مسؤول أفراد" });
+    if (sector === "cyber" && role === "personnelOfficer") return res.status(400).json({ error: "الأمن السيبراني ما يكون له مسؤول أفراد" });
     if (!discordId || !discordId.trim()) return res.status(400).json({ error: "حدد الشخص" });
 
     const person = await Personnel.findOne({ discord: discordId.trim() });
@@ -6014,7 +6123,7 @@ app.post("/api/sector/personnel/:discord/note", ensureSectorLeader, async (req, 
 });
 
 app.post("/api/sector/personnel-officer/assign", ensureSectorLeader, async (req, res) => {
-    if (req.sectorInfo.sector === "cyber" || req.sectorInfo.sector === "media") return res.status(400).json({ error: (req.sectorInfo.sector === "media" ? "الهيئة الإعلامية" : "الأمن السيبراني") + " ما يكون لها مسؤول أفراد" });
+    if (req.sectorInfo.sector === "cyber") return res.status(400).json({ error: "الأمن السيبراني ما يكون له مسؤول أفراد" });
     const { discordId } = req.body;
     if (!discordId || !discordId.trim()) return res.status(400).json({ error: "حدد الشخص" });
     const person = await Personnel.findOne({ discord: discordId.trim() });
@@ -16936,6 +17045,8 @@ function buildNav() {
     if (ME.isHighCommand) items.push({ label: '⭐ القيادة العليا', fn: 'renderHighCommandPanel()' });
     if (ME.cyber && (ME.cyber.isMember || ME.cyber.isLeader)) items.push({ label: '🛡️ الأمن السيبراني', fn: 'renderCyberPanel()' });
     if (ME.media && ME.media.canOpen) items.push({ label: '📸 الهيئة الإعلامية', fn: 'renderMediaPanel()' });
+    if (ME.gs && ME.gs.canOpen) items.push({ label: '🛡️ الإدارة العامة للأمن العام' + (ME.tg && ME.tg.gsPending ? ' (' + ME.tg.gsPending + ')' : ''), fn: 'renderGsPanel()' });
+    if (ME.tg && (ME.tg.canSubmit || ME.tg.hasDecisions || ME.isHighCommand)) items.push({ label: '📨 البرقيات والقرارات' + ((ME.tg.unread + ME.tg.unreadDec + (ME.tg.hcPending || 0)) ? ' (' + (ME.tg.unread + ME.tg.unreadDec + (ME.tg.hcPending || 0)) + ')' : ''), fn: 'renderTgPage()' });
     if (ME.isViolationsOfficer) items.push({ label: '⚖️ مسؤول المخالفات', fn: 'renderViolationsOfficerPanel()' });
     if (ME.isMPReviewer) items.push({ label: '🚔 مراجعة (مخالفات • إجازات • أعذار)', fn: 'renderMPReviewPanel()' });
     if (ME.canFraud) items.push({ label: '🛡️ كشف التلاعب', fn: 'renderFraudPanel()' });
@@ -18849,6 +18960,7 @@ function renderSectorsBox() {
             <div id="picker-mp-deputy"></div>
             <div id="picker-mp-personnelOfficer"></div>
         </div>
+        <div id="gs-lead-box"></div>
         <div class="card">
             <h3>⭐ القيادة العليا</h3>
             <div style="color:var(--muted);font-size:12px;margin-bottom:8px;">تراجع كل طلبات الترقية والتنزيل من كل القطاعات — تقدر تضيف أكثر من شخص.</div>
@@ -18857,6 +18969,7 @@ function renderSectorsBox() {
             <div id="hc-members-list" style="margin-top:10px;">جارِ التحميل...</div>
         </div>\`;
     loadHighCommandList();
+    if (typeof gsLeadLoad === 'function') gsLeadLoad();
     flReceptionMount();
     flHideCyberPO();
 }
@@ -20985,7 +21098,7 @@ async function enterSummon() {
 
 async function loadPersonnel() {
     const box = document.getElementById('admin-content');
-    box.innerHTML = \`<div class="card row"><h3 style="margin:0;">الحسابات</h3><button class="btn sm" style="background:#78350f;color:#fff;" onclick="openWarnAllForm()">📢 إشعار للجميع</button></div><div class="card"><input id="p-search" placeholder="بحث بالاسم / اليونت / رقم البطاقة" onkeyup="if(event.key==='Enter') searchPersonnel()"><button class="btn sm" onclick="searchPersonnel()">بحث</button></div><div id="p-list"></div>\`;
+    box.innerHTML = \`<div class="card row"><h3 style="margin:0;">الحسابات</h3><div class="row" style="gap:6px;"><button class="btn sm" style="background:#065f46;color:#fff;" onclick="openLeaveRenewForm()">🌴 تجديد الإجازات</button><button class="btn sm" style="background:#78350f;color:#fff;" onclick="openWarnAllForm()">📢 إشعار للجميع</button></div></div><div class="card"><input id="p-search" placeholder="بحث بالاسم / اليونت / رقم البطاقة" onkeyup="if(event.key==='Enter') searchPersonnel()"><button class="btn sm" onclick="searchPersonnel()">بحث</button></div><div id="p-list"></div>\`;
     searchPersonnel();
 }
 let personnelCache = [];
@@ -21002,13 +21115,14 @@ async function searchPersonnel() {
             <div class="row">
                 <div>
                     <b>\${p.registeredName || p.discordTag}</b> <span style="color:var(--muted);font-size:12px;">\${p.unit || ''} • \${p.rank}</span>
-                    <div style="font-size:13px;color:#94a3b8;">النقاط: \${p.points} \${p.isBlocked ? '• 🚫 موقوف' : ''} • رقم البطاقة: \${p.cardNumber || '-'}</div>
+                    <div style="font-size:13px;color:#94a3b8;">النقاط: \${p.points} \${p.isBlocked ? '• 🚫 موقوف' : ''} • 🌴 الإجازات: \${p.leaveBalance == null ? '-' : p.leaveBalance} • رقم البطاقة: \${p.cardNumber || '-'}</div>
                 </div>
                 <div class="row" style="gap:6px;">
                     \${devLoginBtn(p.discord)}
                     <button class="btn sm gray" onclick="openCardModal('\${p.discord}')">🪪 البطاقة</button>
                     <button class="btn sm gray" onclick="toggleEdit(\${i})">تعديل</button>
                     <button class="btn sm gray" onclick="addNote('\${p.discord}')">ملاحظة</button>
+                    <button class="btn sm" style="background:#065f46;color:#fff;" onclick="renewOneLeave(\${i})">🌴 تجديد إجازة</button>
                     <button class="btn sm" style="background:#7f1d1d;color:#fff;" onclick="openWarnForm('\${p.discord}','/api/senior/personnel/')">⚠️ تحذير</button>
                     <button class="btn sm \${p.isBlocked ? '' : 'danger'}" onclick="toggleBlock('\${p.discord}', \${!p.isBlocked})">\${p.isBlocked ? 'إلغاء الإيقاف' : 'إيقاف (بند)'}</button>
                     <button class="btn sm danger" onclick="deletePersonnel('\${p.discord}', '\${(p.registeredName || p.discordTag || '').replace(/'/g, "\\\\'")}')">🗑️ حذف نهائي</button>
@@ -21062,6 +21176,128 @@ function addNote(discordId) {
 function toggleBlock(discordId, blocked) {
     api('/api/senior/personnel/' + discordId + '/block', { method: 'POST', body: JSON.stringify({ blocked }) })
         .then(() => { toast('تم التحديث'); searchPersonnel(); }).catch(e => toast(e.message));
+}
+/* ── تجديد الإجازات (يدوي: الكل / مستثنى / فرد — وتلقائي: كل X يوم/شهر) ── */
+let LR = { amount: 10, auto: {}, picked: {}, list: [] };
+async function lrLoad() {
+    const d = await api('/api/senior/leave-renew', { noLock: true });
+    LR.amount = d.amount; LR.auto = d.auto || {};
+    return d;
+}
+function lrDate(d) { try { return new Date(d).toLocaleString('ar-SA', { dateStyle: 'short', timeStyle: 'short' }); } catch (e) { return ''; } }
+function lrAmountNow() {
+    const el = document.getElementById('lr-amount');
+    const v = el ? parseInt(el.value, 10) : LR.amount;
+    return (isFinite(v) && v >= 1 && v <= 365) ? v : null;
+}
+async function openLeaveRenewForm() {
+    const box = document.getElementById('wf-box');
+    box.innerHTML = '<h3>🌴 تجديد الإجازات</h3><div style="color:var(--muted);">جارِ التحميل...</div>';
+    document.getElementById('wf-overlay').classList.add('open');
+    try { await lrLoad(); } catch (e) { toast(e.message); closeWarnForm(); return; }
+    const a = LR.auto || {};
+    const info = a.enabled
+        ? ('✅ شغّال — كل ' + a.every + (a.unit === 'months' ? ' شهر' : ' يوم') + (a.nextAt ? ' • التجديد الجاي: ' + lrDate(a.nextAt) : '') + (a.lastAt ? ' • آخر تجديد: ' + lrDate(a.lastAt) : ''))
+        : '⏸️ متوقف';
+    box.innerHTML =
+        '<h3>🌴 تجديد رصيد الإجازات</h3>' +
+        '<div style="color:var(--muted);font-size:13px;margin-bottom:8px;">التجديد يزيد على رصيد الشخص الحالي مهما كان. مثال: رصيده 5 وتجدد له +10 يصير 15.</div>' +
+        '<label>مقدار التجديد (أيام تنضاف على الرصيد)</label><input type="number" id="lr-amount" min="1" max="365" value="' + LR.amount + '">' +
+        '<div class="wf-actions"><button class="btn sm" onclick="lrManualAll()">🔄 تجديد للكل</button><button class="btn sm gray" onclick="lrOpenPicker()">🎯 مستثنى (أحدد مين يتجدد)</button></div>' +
+        '<div style="border-top:1px solid var(--border);margin-top:16px;padding-top:12px;"><b>⏱️ نظام التجديد التلقائي</b>' +
+        '<div style="color:var(--muted);font-size:12px;margin:4px 0 8px;">' + info + '</div>' +
+        '<label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="lr-auto-on" style="width:auto;"' + (a.enabled ? ' checked' : '') + '> تفعيل التجديد التلقائي</label>' +
+        '<label>كل كم</label><input type="number" id="lr-auto-every" min="1" max="365" value="' + (a.every || 1) + '">' +
+        '<label>الوحدة</label><select id="lr-auto-unit"><option value="days"' + (a.unit === 'days' ? ' selected' : '') + '>يوم</option><option value="months"' + (a.unit !== 'days' ? ' selected' : '') + '>شهر</option></select>' +
+        '<div class="wf-actions"><button class="btn sm" onclick="lrSaveSettings()">💾 حفظ الإعدادات</button></div></div>' +
+        '<div class="wf-actions"><button class="btn gray sm" onclick="closeWarnForm()">إغلاق</button></div>';
+}
+async function lrSaveSettings() {
+    const amount = lrAmountNow();
+    if (amount === null) return toast('مقدار التجديد من 1 إلى 365');
+    const body = {
+        amount: amount,
+        enabled: document.getElementById('lr-auto-on').checked,
+        every: parseInt(document.getElementById('lr-auto-every').value, 10),
+        unit: document.getElementById('lr-auto-unit').value,
+    };
+    try {
+        await api('/api/senior/leave-renew/settings', { method: 'POST', body: JSON.stringify(body) });
+        toast('✅ تم حفظ إعدادات التجديد');
+        openLeaveRenewForm();
+    } catch (e) { toast(e.message); }
+}
+async function lrManualAll() {
+    const amount = lrAmountNow();
+    if (amount === null) return toast('مقدار التجديد من 1 إلى 365');
+    if (!(await confirmModal('راح يتجدد رصيد كل العسكريين: يزيد ' + amount + ' يوم فوق رصيد كل واحد مهما كان عنده. متأكد؟'))) return;
+    try {
+        const r = await api('/api/senior/leave-renew/all', { method: 'POST', body: JSON.stringify({ amount: amount }) });
+        toast('✅ تم تجديد إجازات ' + r.count + ' عسكري');
+        closeWarnForm();
+        if (currentAdminTab === 'personnel') searchPersonnel();
+    } catch (e) { toast(e.message); }
+}
+function lrOpenPicker() {
+    const amount = lrAmountNow();
+    if (amount === null) return toast('مقدار التجديد من 1 إلى 365');
+    LR.amount = amount; LR.picked = {}; LR.list = [];
+    document.getElementById('wf-box').innerHTML =
+        '<h3>🎯 اختر مين يتجدد رصيده</h3>' +
+        '<div style="color:var(--muted);font-size:13px;margin-bottom:8px;">اللي تحددهم بس يتجدد رصيدهم (+' + amount + ' يوم) والباقي ما يتغير. تقدر تبحث وتحدد من أكثر من بحث.</div>' +
+        '<div class="row" style="gap:6px;"><input id="lr-q" placeholder="بحث بالاسم / اليونت / رقم البطاقة" onkeyup="if(event.keyCode===13) lrSearch()" style="flex:1;"><button class="btn sm" onclick="lrSearch()">بحث</button></div>' +
+        '<div id="lr-list" style="max-height:45vh;overflow:auto;margin-top:8px;"></div>' +
+        '<div id="lr-count" style="margin-top:8px;font-size:13px;color:var(--muted);"></div>' +
+        '<div class="wf-actions"><button class="btn gray sm" onclick="openLeaveRenewForm()">رجوع</button><button class="btn sm" onclick="lrSubmitSelected()">🌴 تجديد المحددين</button></div>';
+    lrSearch();
+}
+async function lrSearch() {
+    const qEl = document.getElementById('lr-q');
+    const q = qEl ? qEl.value : '';
+    const box = document.getElementById('lr-list');
+    if (!box) return;
+    box.innerHTML = '<div style="color:var(--muted);">جارِ التحميل...</div>';
+    try {
+        const r = await api('/api/senior/personnel?q=' + encodeURIComponent(q), { noLock: true });
+        LR.list = r.list || [];
+    } catch (e) { box.innerHTML = '<div style="color:#f87171;">' + cardEsc(e.message) + '</div>'; return; }
+    box.innerHTML = LR.list.map(function (p, i) {
+        return '<label class="card" style="display:flex;gap:8px;align-items:center;margin:0 0 6px;cursor:pointer;">' +
+            '<input type="checkbox" style="width:auto;" ' + (LR.picked[p.discord] ? 'checked ' : '') + 'onchange="lrToggle(' + i + ', this.checked)">' +
+            '<span><b>' + cardEsc(p.registeredName || p.discordTag || p.discord) + '</b> <span style="color:var(--muted);font-size:12px;">' + cardEsc(p.unit || '') + ' • رصيده ' + (p.leaveBalance == null ? '-' : p.leaveBalance) + '</span></span></label>';
+    }).join('') || '<div style="color:var(--muted);">لا نتائج</div>';
+    lrCount();
+}
+function lrToggle(i, on) {
+    const p = LR.list[i]; if (!p) return;
+    if (on) LR.picked[p.discord] = p.registeredName || p.discordTag || p.discord; else delete LR.picked[p.discord];
+    lrCount();
+}
+function lrCount() {
+    const el = document.getElementById('lr-count');
+    if (el) el.textContent = 'المحددين: ' + Object.keys(LR.picked).length;
+}
+async function lrSubmitSelected() {
+    const ids = Object.keys(LR.picked);
+    if (!ids.length) return toast('حدد شخص واحد على الأقل');
+    if (!(await confirmModal('راح يتجدد رصيد ' + ids.length + ' عسكري (+' + LR.amount + ' يوم لكل واحد) والباقي ما يتغير. متأكد؟'))) return;
+    try {
+        const r = await api('/api/senior/leave-renew/selected', { method: 'POST', body: JSON.stringify({ ids: ids, amount: LR.amount }) });
+        toast('✅ تم تجديد إجازات ' + r.count + ' عسكري');
+        closeWarnForm();
+        if (currentAdminTab === 'personnel') searchPersonnel();
+    } catch (e) { toast(e.message); }
+}
+async function renewOneLeave(i) {
+    const p = personnelCache[i]; if (!p) return;
+    let pv;
+    try { pv = await api('/api/senior/personnel/' + p.discord + '/leave-renew', { noLock: true }); } catch (e) { return toast(e.message); }
+    if (!(await confirmModal('رصيد إجازات ' + pv.name + ' الحين: ' + pv.before + ' يوم — بعد التجديد (+' + pv.amount + '): ' + pv.after + ' يوم. متأكد؟'))) return;
+    try {
+        const r = await api('/api/senior/personnel/' + p.discord + '/leave-renew', { method: 'POST', body: JSON.stringify({ amount: pv.amount }) });
+        toast('✅ تم التجديد: ' + r.before + ' ← ' + r.after);
+        searchPersonnel();
+    } catch (e) { toast(e.message); }
 }
 let newVehiclePhoto = null;
 async function loadVehicles() {
@@ -26045,6 +26281,7 @@ function flHideCyberPO() {
 
 
 ${MEDIA_CLIENT_JS}
+${GS_CLIENT_JS}
 
 init();
 </script>
@@ -26111,12 +26348,12 @@ async function mediaRoleOf(uid) {
     if (hit && Date.now() - hit.t < 15000) return hit.v;
     const settings = await getSettings();
     const sl = secLead(settings, MEDIA_SECTOR_KEY) || {};
-    const isCommander = !!uid && sl.commanderId === uid, isDeputy = !!uid && sl.deputyId === uid;
+    const isCommander = !!uid && sl.commanderId === uid, isDeputy = !!uid && sl.deputyId === uid, isPO = !!uid && sl.personnelOfficerId === uid;
     const senior = isSeniorAdmin(uid);
     const acc = await Account.findOne({ uid }, { sector: 1 }).lean();
     const isMember = !!(acc && acc.sector === MEDIA_SECTOR_KEY);
-    const isMedia = isCommander || isDeputy || isMember;
-    const v = { isMedia, isLeader: isCommander || isDeputy || senior, isCommander, isDeputy, isMember, canOpen: isMedia || senior };
+    const isMedia = isCommander || isDeputy || isPO || isMember;
+    const v = { isMedia, isLeader: isCommander || isDeputy || isPO || senior, isCommander, isDeputy, isPO, isMember, canOpen: isMedia || senior };
     mediaRoleCache.set(uid, { t: Date.now(), v });
     return v;
 }
@@ -26287,7 +26524,7 @@ app.post("/api/media/snaps", mediaAuth, async (req, res) => {
         if (!image) return res.status(400).json({ error: "ضع صورة صحيحة (حجمها أقل من 4MB)" });
         if ((await MediaSnap.countDocuments({ uid: req.user.id, status: "pending" })) >= 8) return res.status(429).json({ error: "عندك 8 سنابات بانتظار المراجعة، انتظر القائد يراجعها" });
         const name = await mediaName(req.user.id);
-        const isLead = !!(req.mr.isCommander || req.mr.isDeputy);
+        const isLead = !!(req.mr.isCommander || req.mr.isDeputy || req.mr.isPO);
         const s = await MediaSnap.create(Object.assign({
             uid: req.user.id, name, sector, sectorLabel: CONFIG.SECTORS[sector], hasDesign: !!req.body.hasDesign,
             designId: req.body.designId ? String(req.body.designId).slice(0, 40) : null, caption: String(req.body.caption || "").trim().slice(0, 400), image,
@@ -26298,7 +26535,7 @@ app.post("/api/media/snaps", mediaAuth, async (req, res) => {
             return res.json({ ok: true, id: String(s._id), auto: true });
         }
         const settings = await getSettings(); const sl = secLead(settings, MEDIA_SECTOR_KEY) || {};
-        [sl.commanderId, sl.deputyId].filter(Boolean).forEach(t => pushUid(t, { title: CONFIG.SITE_NAME, body: "📸 سناب أمني جديد من " + name + " ينتظر مراجعتك", tag: "media-snap-new", ttl: 86400 }).catch(() => {}));
+        [sl.commanderId, sl.deputyId, sl.personnelOfficerId].filter(Boolean).forEach(t => pushUid(t, { title: CONFIG.SITE_NAME, body: "📸 سناب أمني جديد من " + name + " ينتظر مراجعتك", tag: "media-snap-new", ttl: 86400 }).catch(() => {}));
         await mediaLog({ kind: "snap", uid: req.user.id, name, reason: "رفع سناب — " + CONFIG.SECTORS[sector], byId: req.user.id, byName: name });
         res.json({ ok: true, id: String(s._id) });
     } catch (e) { console.error("❌ /api/media/snaps:", e.message); res.status(500).json({ error: "تعذر إرسال السناب" }); }
@@ -26360,11 +26597,11 @@ app.post("/api/media/snaps/:id/review", mediaLeaderAuth, async (req, res) => {
 // ---------- الأعضاء والرتب ----------
 app.get("/api/media/members", mediaLeaderAuth, async (req, res) => {
     const settings = await getSettings(); const sl = secLead(settings, MEDIA_SECTOR_KEY) || {};
-    const ids = Array.from(new Set((await mediaMemberIds()).concat([sl.commanderId, sl.deputyId].filter(Boolean))));
+    const ids = Array.from(new Set((await mediaMemberIds()).concat([sl.commanderId, sl.deputyId, sl.personnelOfficerId].filter(Boolean))));
     const [pm, nm] = await Promise.all([mediaProfiles(ids), ids.length ? mediaNames(ids) : {}]);
     const grp = async st => { const a = await MediaSnap.aggregate([{ $match: { status: st } }, { $group: { _id: "$uid", n: { $sum: 1 } } }]); const o = {}; a.forEach(x => { o[x._id] = x.n; }); return o; };
     const [ap, pe] = await Promise.all([grp("approved"), grp("pending")]);
-    const list = ids.map(id => { const p = pm[id] || {}; return { uid: id, name: nm[id] || id, rank: p.rankName || "", rankId: p.rankId || null, points: p.points || 0, approved: ap[id] || 0, pending: pe[id] || 0, role: id === sl.commanderId ? "قائد" : id === sl.deputyId ? "نائب" : "عضو" }; })
+    const list = ids.map(id => { const p = pm[id] || {}; return { uid: id, name: nm[id] || id, rank: p.rankName || "", rankId: p.rankId || null, points: p.points || 0, approved: ap[id] || 0, pending: pe[id] || 0, role: id === sl.commanderId ? "قائد" : id === sl.deputyId ? "نائب" : id === sl.personnelOfficerId ? "مسؤول أفراد" : "عضو" }; })
         .sort((a, b) => b.points - a.points);
     res.json({ list });
 });
@@ -26377,7 +26614,7 @@ app.post("/api/media/members/rank", mediaLeaderAuth, async (req, res) => {
         const uid = String(req.body.uid || "");
         if (uid === req.user.id) return res.status(400).json({ error: "ما تقدر تعدّل رتبة نفسك" });
         const settings = await getSettings(); const sl = secLead(settings, MEDIA_SECTOR_KEY) || {};
-        const ids = (await mediaMemberIds()).concat([sl.commanderId, sl.deputyId].filter(Boolean));
+        const ids = (await mediaMemberIds()).concat([sl.commanderId, sl.deputyId, sl.personnelOfficerId].filter(Boolean));
         if (!ids.includes(uid)) return res.status(400).json({ error: "هذا مو من الهيئة الإعلامية" });
         let rankId = null, rankName = "";
         if (req.body.rankId) {
@@ -26444,13 +26681,14 @@ app.get("/api/media/log", mediaLeaderAuth, async (req, res) => {
 app.get("/api/owner/media-team", ensureAuth, async (req, res) => {
     if (!isOwnerUid(req.user.id)) return res.status(403).json({ error: "غير مصرح" });
     const st = await getSettings(); const sl = secLead(st, MEDIA_SECTOR_KEY) || {};
-    const members = (await mediaMemberIds()).filter(i => i !== sl.commanderId && i !== sl.deputyId);
+    const members = (await mediaMemberIds()).filter(i => i !== sl.commanderId && i !== sl.deputyId && i !== sl.personnelOfficerId);
     const ps = members.length ? await Personnel.find({ discord: { $in: members } }, { discord: 1, registeredName: 1 }).lean() : [];
     const pn = {}; ps.forEach(p => { pn[p.discord] = p.registeredName; });
     const fix = async ids => (await admRows(ids)).map(r => Object.assign(r, pn[r.uid] ? { name: pn[r.uid] } : {}));
     res.json({ groups: [
         { key: "commander", label: "🎖️ قائد الهيئة الإعلامية", rows: await fix([sl.commanderId].filter(Boolean)) },
         { key: "deputy", label: "🎖️ نائب الهيئة الإعلامية", rows: await fix([sl.deputyId].filter(Boolean)) },
+        { key: "personnelOfficer", label: "👥 مسؤول أفراد الهيئة الإعلامية", rows: await fix([sl.personnelOfficerId].filter(Boolean)) },
         { key: "members", label: "📸 أعضاء الهيئة الإعلامية", rows: await fix(members) },
     ] });
 });
@@ -26486,7 +26724,7 @@ async function mediaInactiveSweep() {
         if (!cfg.inactiveDays) return;
         const cutoff = new Date(Date.now() - cfg.inactiveDays * 86400000);
         const st = await getSettings(); const sl = secLead(st, MEDIA_SECTOR_KEY) || {};
-        const ids = (await mediaMemberIds()).filter(i => i !== sl.commanderId && i !== sl.deputyId);
+        const ids = (await mediaMemberIds()).filter(i => i !== sl.commanderId && i !== sl.deputyId && i !== sl.personnelOfficerId);
         if (!ids.length) return;
         const [recent, profs, accs] = await Promise.all([
             MediaSnap.distinct("uid", { uid: { $in: ids }, createdAt: { $gte: cutoff } }),
@@ -27093,6 +27331,1017 @@ async function flCmdMedia() {
         });
         ownerModalOpen('📸 هيئة الإعلام', h);
     } catch (e) { ownerModalOpen('📸 هيئة الإعلام', back + '<div style="color:#f87171;">' + spEsc(e.message) + '</div>'); }
+}
+
+`;
+
+// ======================================================================
+// 🛡️ الإدارة العامة للأمن العام + 📨 البرقيات + 📜 القرارات والتعاميم
+// الإدارة العامة مسؤولة عن: الدوريات + أمن الطرق + مكافحة المخدرات
+// ======================================================================
+const GS_SECTOR_KEYS = ["patrol", "roadSecurity", "antiDrugs"];
+const TG_IMP = { normal: "عادية", urgent: "عاجلة", critical: "عاجلة جداً" };
+const TG_STATUS = { new: "جديدة", review: "قيد المراجعة", forwarded: "مرفوعة للقيادة العليا", answered: "تم الرد", closed: "مغلقة" };
+const TG_HC_RESULT = { approved: "✅ موافقة", rejected: "❌ رفض", directive: "📌 توجيه" };
+
+const GsCounter = mongoose.model("GsCounter", new mongoose.Schema({ key: { type: String, unique: true }, n: { type: Number, default: 0 } }));
+async function gsNextNo(key) { const r = await GsCounter.findOneAndUpdate({ key }, { $inc: { n: 1 } }, { upsert: true, new: true }); return r.n; }
+const GsLog = mongoose.model("GsLog", new mongoose.Schema({ kind: String, text: String, byId: String, byName: String, refNo: Number, createdAt: { type: Date, default: Date.now } }));
+async function gsLog(kind, text, byId, byName, refNo) { try { await GsLog.create({ kind, text, byId, byName, refNo }); } catch (e) { } }
+
+const TgMsgSchema = new mongoose.Schema({
+    side: String, // sender | gs | hc | system
+    uid: String, name: String, role: String,
+    text: { type: String, default: "" },
+    audio: { type: Buffer, default: undefined },
+    audioMime: { type: String, default: null }, audioDuration: { type: Number, default: null }, audioWave: { type: String, default: null },
+    audioChannelId: { type: String, default: null }, audioMessageId: { type: String, default: null },
+    hcResult: { type: String, default: null },
+    createdAt: { type: Date, default: Date.now },
+}, { _id: false });
+const Telegram = mongoose.model("Telegram", new mongoose.Schema({
+    no: { type: Number, unique: true, index: true },
+    uid: { type: String, index: true }, name: String, rank: String, unit: String, sectorKey: String, sectorLabel: String, code: String,
+    subject: String, importance: { type: String, default: "normal" }, body: String,
+    atts: { type: [{ _id: false, name: String, data: { type: String, default: null }, channelId: { type: String, default: null }, messageId: { type: String, default: null } }], default: [] },
+    status: { type: String, default: "new", index: true },
+    handledBy: { type: String, default: null }, handledByName: { type: String, default: null },
+    fwd: { type: mongoose.Schema.Types.Mixed, default: null },
+    messages: { type: [TgMsgSchema], default: [] },
+    unreadSender: { type: Number, default: 0 }, unreadGs: { type: Number, default: 1 },
+    closedAt: { type: Date, default: null },
+}, { timestamps: true }));
+
+const GsDecision = mongoose.model("GsDecision", new mongoose.Schema({
+    no: { type: Number, default: null },
+    kind: { type: String, default: "decision" }, // decision | circular
+    title: String, body: String, importance: { type: String, default: "normal" },
+    status: { type: String, default: "incoming", index: true }, // incoming (من القيادة العليا) | issued
+    source: { type: String, default: "gs" }, // hc | gs
+    fromId: String, fromName: String,
+    targets: { type: mongoose.Schema.Types.Mixed, default: {} },
+    issuedAt: { type: Date, default: null }, issuedById: String, issuedByName: String,
+    recipients: { type: [{ _id: false, uid: String, name: String, readAt: { type: Date, default: null } }], default: [] },
+    createdAt: { type: Date, default: Date.now },
+}));
+try { Promise.resolve(GsDecision.collection.createIndex({ "recipients.uid": 1 })).catch(() => { }); } catch (e) { }
+
+function gsRoleOf(uid, settings) {
+    const g = (settings && settings.generalSecurity) || {};
+    const isCommander = !!uid && g.commanderId === uid, isDeputy = !!uid && g.deputyId === uid;
+    const isMember = !!uid && !!(g.members || []).some(m => m.id === uid);
+    const senior = isSeniorAdmin(uid);
+    const isGS = isCommander || isDeputy || isMember;
+    return { isGS, isCommander, isDeputy, isMember, isLeader: isCommander || isDeputy, senior, canOpen: isGS || senior };
+}
+function gsIds(settings) {
+    const g = (settings && settings.generalSecurity) || {};
+    return Array.from(new Set([g.commanderId, g.deputyId].concat((g.members || []).map(m => m.id)).filter(Boolean)));
+}
+function hcIds(settings) { return Array.from(new Set((settings.highCommand || []).map(m => m.id).filter(Boolean))); }
+function tgIsHC(uid, settings) { return !!uid && (isHighCommand(uid, settings) || isOwnerUid(uid)); }
+function tgDateAr(d) { try { return new Date(d).toLocaleString("ar-SA", { timeZone: "Asia/Riyadh", dateStyle: "long", timeStyle: "short" }); } catch (e) { return ""; } }
+function gsRoleLabel(r) { return r.isCommander ? "قائد الأمن العام" : r.isDeputy ? "نائب قائد الأمن العام" : r.isMember ? "إدارة الأمن العام" : "كبار المسؤولين"; }
+
+async function tgSenderInfo(uid) {
+    const [acc, p] = await Promise.all([
+        Account.findOne({ uid }, { sector: 1, isOfficer: 1, fullName: 1 }).lean(),
+        Personnel.findOne({ discord: uid }, { registeredName: 1, rank: 1, unit: 1, cardNumber: 1, sector: 1 }).lean(),
+    ]);
+    const sectorKey = (acc && acc.sector) || (p && p.sector) || null;
+    const military = !!(sectorKey && CONFIG.SECTORS[sectorKey] && sectorKey !== "media");
+    const canSubmit = !!(p && p.registeredName && (military || (acc && acc.isOfficer)));
+    return {
+        canSubmit, reason: canSubmit ? null : "البرقيات لأفراد القطاعات العسكرية والضباط فقط",
+        sectorKey, sectorLabel: military ? CONFIG.SECTORS[sectorKey] : (acc && acc.isOfficer ? "سلك الضباط" : "-"),
+        name: (p && p.registeredName) || (acc && acc.fullName) || uid, rank: (p && p.rank) || "-", unit: (p && p.unit) || "-", code: (p && p.cardNumber) || "-",
+    };
+}
+async function tgMeBadge(uid, settings) {
+    const out = { canSubmit: false, unread: 0, hasDecisions: false, unreadDec: 0, gsPending: 0, hcPending: 0 };
+    try {
+        const info = await tgSenderInfo(uid);
+        out.canSubmit = info.canSubmit;
+        const gs = gsRoleOf(uid, settings);
+        const [u, dAny, dUnread, gsP, hcP] = await Promise.all([
+            Telegram.countDocuments({ uid, unreadSender: { $gt: 0 } }),
+            GsDecision.exists({ status: "issued", "recipients.uid": uid }),
+            GsDecision.countDocuments({ status: "issued", recipients: { $elemMatch: { uid, readAt: null } } }),
+            gs.canOpen ? Telegram.countDocuments({ unreadGs: { $gt: 0 }, status: { $ne: "closed" } }) : 0,
+            tgIsHC(uid, settings) ? Telegram.countDocuments({ status: "forwarded" }) : 0,
+        ]);
+        out.unread = u; out.hasDecisions = !!dAny; out.unreadDec = dUnread; out.gsPending = gsP; out.hcPending = hcP;
+    } catch (e) { }
+    return out;
+}
+
+function tgOfficialText(t) {
+    return "بسم الله الرحمن الرحيم\n\nإلى سعادة قيادة الإدارة العامة للأمن العام المحترمين،\n\nالسلام عليكم ورحمة الله وبركاته، وبعد:\n\nنرفع إلى سعادتكم هذه البرقية بشأن (" + t.subject + ")، وتفاصيلها كالتالي:\n\n" + t.body + "\n\nآملين منكم الاطلاع على مضمونها ودراستها، واتخاذ ما ترونه مناسبًا حيالها وفق الصلاحيات والأنظمة المعمول بها.\n\nوتفضلوا بقبول فائق الاحترام والتقدير.";
+}
+function tgFwdOfficialText(t) {
+    const f = t.fwd || {};
+    return "بسم الله الرحمن الرحيم\n\nإلى سعادة القيادة العليا المحترمين،\n\nالسلام عليكم ورحمة الله وبركاته، وبعد:\n\nنرفع إلى سعادتكم برقية واردة إلى الإدارة العامة للأمن العام من (" + t.name + " — " + t.rank + " — " + t.sectorLabel + ") بشأن (" + (f.subject || t.subject) + ")، وقد اطلعت عليها الإدارة العامة ونصها الأصلي مرفق أدناه.\n\n" + (f.body ? "ملخص الإدارة العامة:\n" + f.body + "\n\n" : "") + "توصية الإدارة العامة:\n" + (f.recommendation || "-") + "\n\nآملين منكم الاطلاع على مضمونها ودراستها، واتخاذ ما ترونه مناسبًا حيالها وفق الصلاحيات والأنظمة المعمول بها.\n\nوتفضلوا بقبول فائق الاحترام والتقدير.";
+}
+function gsDecisionOfficial(d) {
+    const kindL = d.kind === "circular" ? "تعميم" : "قرار";
+    return "الإدارة العامة للأمن العام\n" + kindL + " رقم (" + (d.no || "-") + ")\nالتاريخ: " + tgDateAr(d.issuedAt || d.createdAt) + "\nالموضوع: " + d.title + "\n\nبسم الله الرحمن الرحيم\n\n" + d.body + "\n\n" + (d.source === "hc" ? "صادر بتوجيه من القيادة العليا.\n\n" : "") + "الإدارة العامة للأمن العام" + (d.issuedByName ? "\n" + d.issuedByName : "");
+}
+function tgRow(t) {
+    return { id: String(t._id), no: t.no, name: t.name, rank: t.rank, sectorLabel: t.sectorLabel, subject: t.subject, importance: t.importance, impLabel: TG_IMP[t.importance] || TG_IMP.normal, status: t.status, statusLabel: TG_STATUS[t.status] || t.status, createdAt: t.createdAt, updatedAt: t.updatedAt, unreadSender: t.unreadSender || 0, unreadGs: t.unreadGs || 0, handledByName: t.handledByName || null };
+}
+function tgView(t, role) {
+    const f = t.fwd || null;
+    return {
+        id: String(t._id), no: t.no, name: t.name, rank: t.rank, unit: t.unit, sectorLabel: t.sectorLabel, code: t.code,
+        subject: t.subject, importance: t.importance, impLabel: TG_IMP[t.importance] || TG_IMP.normal, body: t.body,
+        status: t.status, statusLabel: TG_STATUS[t.status] || t.status, handledByName: t.handledByName || null,
+        createdAt: t.createdAt, closedAt: t.closedAt || null,
+        atts: (t.atts || []).map((a, i) => ({ i, name: a.name })),
+        official: tgOfficialText(t),
+        fwd: f ? (role === "owner" ? { at: f.at } : { at: f.at, byName: f.byName, subject: f.subject, importance: f.importance, impLabel: TG_IMP[f.importance] || TG_IMP.normal, body: f.body, recommendation: f.recommendation, atts: (f.atts || []).map((a, i) => ({ i, name: a.name })) }) : null,
+        fwdOfficial: f && role !== "owner" ? tgFwdOfficialText(t) : null,
+        messages: (t.messages || []).map((m, i) => ({ i, side: m.side, name: m.name, role: m.role, text: m.text, hasAudio: !!(m.audioDuration || m.audioChannelId), audioDuration: m.audioDuration || null, hcResult: m.hcResult || null, hcLabel: m.hcResult ? TG_HC_RESULT[m.hcResult] : null, at: m.createdAt })),
+    };
+}
+async function tgSaveAtts(arr) {
+    const out = [];
+    for (const raw of (Array.isArray(arr) ? arr : []).slice(0, 4)) {
+        const s = typeof raw === "string" ? raw : "";
+        if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(s) || s.length > 2500000) continue;
+        const up = await discordSaveImage(s, "telegram").catch(() => null);
+        out.push(up ? { name: "مرفق " + (out.length + 1), channelId: up.channelId, messageId: up.messageId } : { name: "مرفق " + (out.length + 1), data: s });
+    }
+    return out;
+}
+async function tgLoad(req, res, withAudio) {
+    const id = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(id)) { res.status(404).json({ error: "البرقية غير موجودة" }); return null; }
+    const q = Telegram.findById(id);
+    if (!withAudio) q.select("-messages.audio");
+    const t = await q.lean();
+    if (!t) { res.status(404).json({ error: "البرقية غير موجودة" }); return null; }
+    const st = await getSettings(), uid = req.user.id, gs = gsRoleOf(uid, st);
+    let role = null;
+    if (t.uid === uid) role = "owner"; else if (gs.canOpen) role = "gs"; else if (tgIsHC(uid, st) && t.fwd) role = "hc";
+    if (!role) { res.status(403).json({ error: "ما عندك صلاحية على هذي البرقية" }); return null; }
+    return { t, role, st, gs };
+}
+async function tgBuildMsg(b, side, uid, name, roleLabel) {
+    const text = String(b.text || "").trim().slice(0, 2000);
+    const au = supportCleanAudio(b);
+    if (!text && !au) return { error: "اكتب رسالة أو سجّل صوت" };
+    const msg = { side, uid, name, role: roleLabel, text, createdAt: new Date() };
+    if (au) Object.assign(msg, await supportAudioFields(au));
+    return { msg };
+}
+function gsAuth(req, res, next) {
+    if (!req.isAuthenticated || !req.isAuthenticated()) return res.status(401).json({ error: "غير مسجّل دخول" });
+    getSettings().then(st => {
+        const r = gsRoleOf(req.user.id, st);
+        if (!r.canOpen) return res.status(403).json({ error: "هذي الصفحة للإدارة العامة للأمن العام فقط" });
+        req.gs = r; req.settings = st; next();
+    }).catch(() => res.status(500).json({ error: "تعذر التحقق من الصلاحية" }));
+}
+
+// ───────── البرقيات: للعسكري ─────────
+app.get("/api/tg/me", ensureAuth, async (req, res) => {
+    try {
+        const st = await getSettings(), info = await tgSenderInfo(req.user.id);
+        const mine = await Telegram.find({ uid: req.user.id }, { messages: 0, atts: 0, fwd: 0, body: 0 }).sort({ createdAt: -1 }).limit(60).lean();
+        res.json({ canSubmit: info.canSubmit, reason: info.reason, me: { name: info.name, rank: info.rank, sectorLabel: info.sectorLabel, code: info.code }, isGS: gsRoleOf(req.user.id, st).canOpen, isHC: tgIsHC(req.user.id, st), mine: mine.map(tgRow) });
+    } catch (e) { res.status(500).json({ error: "تعذر التحميل" }); }
+});
+app.post("/api/tg/submit", ensureAuth, async (req, res) => {
+    try {
+        const info = await tgSenderInfo(req.user.id);
+        if (!info.canSubmit) return res.status(403).json({ error: info.reason });
+        const b = req.body || {};
+        const subject = String(b.subject || "").trim().slice(0, 120);
+        const body = String(b.body || "").trim().slice(0, 4000);
+        const importance = TG_IMP[b.importance] ? b.importance : "normal";
+        if (subject.length < 3) return res.status(400).json({ error: "اكتب موضوع البرقية" });
+        if (body.length < 10) return res.status(400).json({ error: "اكتب تفاصيل البرقية (10 أحرف على الأقل)" });
+        if (b.oath !== true) return res.status(400).json({ error: "لازم تعتمد البرقية وتقرّ بصحة ما ورد فيها" });
+        const recent = await Telegram.countDocuments({ uid: req.user.id, createdAt: { $gte: new Date(Date.now() - 3600000) } });
+        if (recent >= 5) return res.status(429).json({ error: "رفعت برقيات كثيرة، انتظر شوي" });
+        const atts = await tgSaveAtts(b.atts);
+        const no = await gsNextNo("telegram");
+        const t = await Telegram.create({ no, uid: req.user.id, name: info.name, rank: info.rank, unit: info.unit, sectorKey: info.sectorKey, sectorLabel: info.sectorLabel, code: info.code, subject, importance, body, atts, status: "new", unreadGs: 1 });
+        const st = await getSettings();
+        flNotifyMany(gsIds(st), { title: CONFIG.SITE_NAME, body: "📨 برقية جديدة رقم " + no + " (" + TG_IMP[importance] + ") من " + info.name + " — " + subject, tag: "tg-new-" + no, ttl: 86400 }).catch(() => { });
+        await gsLog("telegram", "رفع برقية رقم " + no + " — " + subject, req.user.id, info.name, no);
+        res.json({ ok: true, id: String(t._id), no });
+    } catch (e) { console.error("❌ /api/tg/submit:", e.message); res.status(500).json({ error: "تعذر رفع البرقية" }); }
+});
+app.get("/api/tg/decisions/mine", ensureAuth, async (req, res) => {
+    try {
+        const uid = req.user.id;
+        const list = await GsDecision.find({ status: "issued", "recipients.uid": uid }, { recipients: { $elemMatch: { uid } }, no: 1, kind: 1, title: 1, body: 1, source: 1, issuedAt: 1, issuedByName: 1, createdAt: 1 }).sort({ issuedAt: -1 }).limit(60).lean();
+        res.json({ list: list.map(d => ({ id: String(d._id), no: d.no, kind: d.kind, title: d.title, official: gsDecisionOfficial(d), issuedAt: d.issuedAt, readAt: (d.recipients && d.recipients[0] && d.recipients[0].readAt) || null })) });
+    } catch (e) { res.status(500).json({ error: "تعذر التحميل" }); }
+});
+app.post("/api/tg/decisions/:id/read", ensureAuth, async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+    await GsDecision.updateOne({ _id: req.params.id }, { $set: { "recipients.$[r].readAt": new Date() } }, { arrayFilters: [{ "r.uid": req.user.id, "r.readAt": null }] });
+    res.json({ ok: true });
+});
+// ───────── القيادة العليا ─────────
+app.get("/api/tg/hc/list", ensureAuth, async (req, res) => {
+    const st = await getSettings();
+    if (!tgIsHC(req.user.id, st)) return res.status(403).json({ error: "للقيادة العليا فقط" });
+    const list = await Telegram.find({ fwd: { $ne: null } }, { messages: 0, atts: 0, body: 0 }).sort({ updatedAt: -1 }).limit(80).lean();
+    res.json({ list: list.map(t => Object.assign(tgRow(t), { fwdAt: t.fwd && t.fwd.at })) });
+});
+app.post("/api/tg/hc/decisions", ensureAuth, async (req, res) => {
+    const st = await getSettings();
+    if (!tgIsHC(req.user.id, st)) return res.status(403).json({ error: "للقيادة العليا فقط" });
+    const title = String((req.body || {}).title || "").trim().slice(0, 120), body = String((req.body || {}).body || "").trim().slice(0, 4000);
+    if (title.length < 3 || body.length < 5) return res.status(400).json({ error: "اكتب عنوان القرار ونصه" });
+    const name = await mediaName(req.user.id);
+    const d = await GsDecision.create({ kind: (req.body || {}).kind === "circular" ? "circular" : "decision", title, body, status: "incoming", source: "hc", fromId: req.user.id, fromName: name });
+    flNotifyMany(gsIds(st), { title: CONFIG.SITE_NAME, body: "⭐ قرار جديد من القيادة العليا بانتظار إصداره: " + title, tag: "gs-dec-in-" + d._id, ttl: 86400 }).catch(() => { });
+    await gsLog("decision", "قرار وارد من القيادة العليا: " + title, req.user.id, name);
+    res.json({ ok: true });
+});
+app.post("/api/tg/:id/hc-reply", ensureAuth, async (req, res) => {
+    try {
+        const L = await tgLoad(req, res, false); if (!L) return;
+        if (L.role !== "hc") return res.status(403).json({ error: "الرد للقيادة العليا فقط" });
+        if (!["forwarded", "answered"].includes(L.t.status)) return res.status(400).json({ error: "هذي البرقية مو بانتظار رد" });
+        const b = req.body || {};
+        if (!TG_HC_RESULT[b.result]) return res.status(400).json({ error: "حدد نوع الرد (موافقة / رفض / توجيه)" });
+        const name = await mediaName(req.user.id);
+        const r = await tgBuildMsg(b, "hc", req.user.id, name, "القيادة العليا");
+        if (r.error) return res.status(400).json({ error: r.error });
+        r.msg.hcResult = b.result;
+        await Telegram.updateOne({ _id: L.t._id }, { $push: { messages: r.msg }, $set: { status: "answered" }, $inc: { unreadGs: 1, unreadSender: 1 } });
+        flNotifyMany(gsIds(L.st).concat([L.t.uid]), { title: CONFIG.SITE_NAME, body: "⭐ رد القيادة العليا على البرقية رقم " + L.t.no + ": " + TG_HC_RESULT[b.result], tag: "tg-hc-" + L.t.no, ttl: 86400 }).catch(() => { });
+        await gsLog("telegram", "رد القيادة العليا على برقية رقم " + L.t.no + " — " + TG_HC_RESULT[b.result], req.user.id, name, L.t.no);
+        res.json({ ok: true });
+    } catch (e) { console.error("❌ hc-reply:", e.message); res.status(500).json({ error: "تعذر إرسال الرد" }); }
+});
+// ───────── تفاصيل البرقية + المحادثة (عسكري / إدارة / قيادة عليا) ─────────
+app.get("/api/tg/:id", ensureAuth, async (req, res) => {
+    const L = await tgLoad(req, res, false); if (!L) return;
+    if (L.role === "owner") await Telegram.updateOne({ _id: L.t._id }, { $set: { unreadSender: 0 } });
+    if (L.role === "gs") await Telegram.updateOne({ _id: L.t._id }, { $set: { unreadGs: 0 } });
+    res.json({ tg: tgView(L.t, L.role), role: L.role });
+});
+app.post("/api/tg/:id/message", ensureAuth, async (req, res) => {
+    try {
+        const L = await tgLoad(req, res, false); if (!L) return;
+        if (L.role === "hc") return res.status(403).json({ error: "رد القيادة العليا من زر الرد الرسمي" });
+        if (L.t.status === "closed") return res.status(400).json({ error: "البرقية مغلقة" });
+        const b = req.body || {};
+        if (L.role === "owner") {
+            const r = await tgBuildMsg(b, "sender", req.user.id, L.t.name, "مقدم البرقية");
+            if (r.error) return res.status(400).json({ error: r.error });
+            const set = L.t.status === "answered" ? { status: "review" } : {};
+            await Telegram.updateOne({ _id: L.t._id }, { $push: { messages: r.msg }, $set: set, $inc: { unreadGs: 1 } });
+            flNotifyMany(gsIds(L.st), { title: CONFIG.SITE_NAME, body: "💬 رسالة جديدة على البرقية رقم " + L.t.no + " من " + L.t.name, tag: "tg-msg-" + L.t.no, ttl: 86400 }).catch(() => { });
+        } else {
+            const name = await mediaName(req.user.id);
+            const r = await tgBuildMsg(b, "gs", req.user.id, name, gsRoleLabel(L.gs));
+            if (r.error) return res.status(400).json({ error: r.error });
+            const set = { handledBy: req.user.id, handledByName: name };
+            if (L.t.status === "new") set.status = "review";
+            if (b.finish === "answered" && L.t.status !== "forwarded") set.status = "answered";
+            if (b.finish === "closed") { set.status = "closed"; set.closedAt = new Date(); }
+            await Telegram.updateOne({ _id: L.t._id }, { $push: { messages: r.msg }, $set: set, $inc: { unreadSender: 1 } });
+            pushUid(L.t.uid, { title: CONFIG.SITE_NAME, body: "📨 رد جديد على برقيتك رقم " + L.t.no + " من " + gsRoleLabel(L.gs), tag: "tg-reply-" + L.t.no, ttl: 86400 }).catch(() => { });
+            await gsLog("telegram", "رد على برقية رقم " + L.t.no, req.user.id, name, L.t.no);
+        }
+        res.json({ ok: true });
+    } catch (e) { console.error("❌ tg message:", e.message); res.status(500).json({ error: "تعذر الإرسال" }); }
+});
+app.get("/api/tg/:id/audio/:i", ensureAuth, async (req, res) => {
+    const L = await tgLoad(req, res, true); if (!L) return;
+    const m = (L.t.messages || [])[parseInt(req.params.i, 10)];
+    if (!m) return res.status(404).end();
+    if (!(m.audio && (m.audio.length || (m.audio.buffer && m.audio.buffer.length))) && m.audioChannelId && m.audioMessageId) {
+        try { const u = await discordImageUrl(m.audioChannelId, m.audioMessageId, "tgv:" + L.t._id + ":" + req.params.i); if (u) return res.redirect(u); } catch (e) { }
+        return res.status(503).end();
+    }
+    if (!m.audio) return res.status(404).end();
+    const buf = Buffer.from(m.audio.buffer ? m.audio.buffer : m.audio);
+    res.set({ "Content-Type": m.audioMime || "audio/webm", "Cache-Control": "private, max-age=3600", "Content-Length": buf.length });
+    res.end(buf);
+});
+app.get("/api/tg/:id/att/:i", ensureAuth, async (req, res) => {
+    const L = await tgLoad(req, res, false); if (!L) return;
+    const fromFwd = req.query.src === "fwd";
+    if (fromFwd && L.role === "owner") return res.status(403).end();
+    const arr = fromFwd ? ((L.t.fwd && L.t.fwd.atts) || []) : (L.t.atts || []);
+    const a = arr[parseInt(req.params.i, 10)];
+    if (!a) return res.status(404).end();
+    if (a.channelId && a.messageId) {
+        try { const u = await discordImageUrl(a.channelId, a.messageId, "tga:" + L.t._id + (fromFwd ? "f" : "") + req.params.i); if (u) return res.redirect(u); } catch (e) { }
+        return res.status(503).end();
+    }
+    const m = /^data:(image\/[a-z+]+);base64,(.+)$/s.exec(a.data || "");
+    if (!m) return res.status(404).end();
+    res.set("Content-Type", m[1]); res.set("Cache-Control", "private, max-age=300");
+    res.end(Buffer.from(m[2], "base64"));
+});
+
+// ───────── لوحة الإدارة العامة للأمن العام ─────────
+app.get("/api/gs/overview", gsAuth, async (req, res) => {
+    try {
+        const st = req.settings, dayStart = attDayStart(new Date()).getTime();
+        const sectors = [];
+        for (const k of GS_SECTOR_KEYS) {
+            const ids = (await getSectorMemberIds(k)) || [];
+            const sl = secLead(st, k) || {};
+            const has = ids.length > 0;
+            const [inNow, absent, pv, pr, pl, al] = await Promise.all([
+                has ? AttStatus.countDocuments({ uid: { $in: ids }, status: "in" }) : 0,
+                RecRow.countDocuments({ dayKey: dayStart, kind: "absent", sectorKey: k, removedAt: null }),
+                has ? Violation.countDocuments({ reporterDiscord: { $in: ids }, status: "pending", kind: { $ne: "report" } }) : 0,
+                has ? Violation.countDocuments({ reporterDiscord: { $in: ids }, status: "pending", kind: "report" }) : 0,
+                LeaveRequest.countDocuments({ sector: k, status: "pending" }),
+                LeaveRequest.countDocuments({ sector: k, status: "approved" }),
+            ]);
+            sectors.push({ key: k, label: CONFIG.SECTORS[k], members: ids.length, inNow, absent, pendingViolations: pv, pendingReports: pr, pendingLeaves: pl, activeLeaves: al, lead: { commander: sl.commanderName || null, deputy: sl.deputyName || null, personnelOfficer: sl.personnelOfficerName || null } });
+        }
+        const sum = f => sectors.reduce((a, s) => a + (s[f] || 0), 0);
+        const [tgNew, tgReview, tgFwd, tgAns, decIssued, decIncoming] = await Promise.all([
+            Telegram.countDocuments({ status: "new" }), Telegram.countDocuments({ status: "review" }), Telegram.countDocuments({ status: "forwarded" }), Telegram.countDocuments({ status: "answered" }),
+            GsDecision.countDocuments({ status: "issued" }), GsDecision.countDocuments({ status: "incoming" }),
+        ]);
+        const g = st.generalSecurity || {};
+        res.json({
+            role: req.gs, sectors,
+            totals: { members: sum("members"), inNow: sum("inNow"), absent: sum("absent"), pendingViolations: sum("pendingViolations"), pendingReports: sum("pendingReports"), pendingLeaves: sum("pendingLeaves"), activeLeaves: sum("activeLeaves") },
+            telegrams: { new: tgNew, review: tgReview, forwarded: tgFwd, answered: tgAns },
+            decisions: { issued: decIssued, incoming: decIncoming },
+            gsLead: { commander: g.commanderName || null, deputy: g.deputyName || null, members: (g.members || []).map(m => m.name) },
+            sectorsAll: Object.keys(CONFIG.SECTORS).filter(k => k !== "media").map(k => ({ key: k, label: CONFIG.SECTORS[k] })),
+        });
+    } catch (e) { console.error("❌ gs overview:", e.message); res.status(500).json({ error: "تعذر تحميل النظرة العامة" }); }
+});
+app.get("/api/gs/telegrams", gsAuth, async (req, res) => {
+    const status = String(req.query.status || "");
+    const cond = TG_STATUS[status] ? { status } : {};
+    const list = await Telegram.find(cond, { messages: 0, atts: 0, fwd: 0, body: 0 }).sort({ updatedAt: -1 }).limit(100).lean();
+    res.json({ list: list.map(tgRow) });
+});
+app.post("/api/gs/telegrams/:id/status", gsAuth, async (req, res) => {
+    const L = await tgLoad(req, res, false); if (!L) return;
+    const status = String((req.body || {}).status || "");
+    if (!["review", "closed"].includes(status)) return res.status(400).json({ error: "حالة غير صحيحة" });
+    const name = await mediaName(req.user.id);
+    const set = { status, handledBy: req.user.id, handledByName: name };
+    if (status === "closed") set.closedAt = new Date();
+    await Telegram.updateOne({ _id: L.t._id }, { $set: set, $push: { messages: { side: "system", name, role: gsRoleLabel(req.gs), text: status === "closed" ? "تم إغلاق البرقية" : "البرقية قيد المراجعة لدى الإدارة العامة", createdAt: new Date() } }, $inc: { unreadSender: 1 } });
+    pushUid(L.t.uid, { title: CONFIG.SITE_NAME, body: status === "closed" ? "📨 تم إغلاق برقيتك رقم " + L.t.no : "📨 برقيتك رقم " + L.t.no + " قيد المراجعة", tag: "tg-st-" + L.t.no, ttl: 86400 }).catch(() => { });
+    await gsLog("telegram", (status === "closed" ? "إغلاق" : "استلام") + " برقية رقم " + L.t.no, req.user.id, name, L.t.no);
+    res.json({ ok: true });
+});
+app.post("/api/gs/telegrams/:id/forward", gsAuth, async (req, res) => {
+    try {
+        const L = await tgLoad(req, res, false); if (!L) return;
+        if (L.t.status === "forwarded") return res.status(400).json({ error: "سبق رفعها للقيادة العليا وبانتظار الرد" });
+        if (L.t.status === "closed") return res.status(400).json({ error: "البرقية مغلقة" });
+        const b = req.body || {};
+        const subject = String(b.subject || "").trim().slice(0, 120) || L.t.subject;
+        const importance = TG_IMP[b.importance] ? b.importance : L.t.importance;
+        const summary = String(b.body || "").trim().slice(0, 3000);
+        const recommendation = String(b.recommendation || "").trim().slice(0, 2000);
+        if (recommendation.length < 3) return res.status(400).json({ error: "اكتب توصية الإدارة العامة" });
+        if (!hcIds(L.st).length) return res.status(400).json({ error: "ما فيه أعضاء معيّنين بالقيادة العليا" });
+        const name = await mediaName(req.user.id);
+        const atts = await tgSaveAtts(b.atts);
+        const fwd = { at: new Date(), byId: req.user.id, byName: name, byRole: gsRoleLabel(req.gs), subject, importance, body: summary, recommendation, atts };
+        await Telegram.updateOne({ _id: L.t._id }, { $set: { fwd, status: "forwarded", handledBy: req.user.id, handledByName: name }, $push: { messages: { side: "system", name, role: gsRoleLabel(req.gs), text: "تم رفع البرقية للقيادة العليا", createdAt: new Date() } }, $inc: { unreadSender: 1 } });
+        flNotifyMany(hcIds(L.st), { title: CONFIG.SITE_NAME, body: "📨 برقية مرفوعة من الإدارة العامة للأمن العام (" + TG_IMP[importance] + ") — " + subject, tag: "tg-fwd-" + L.t.no, ttl: 86400 * 2 }).catch(() => { });
+        pushUid(L.t.uid, { title: CONFIG.SITE_NAME, body: "📨 تم رفع برقيتك رقم " + L.t.no + " للقيادة العليا", tag: "tg-fwd-u-" + L.t.no, ttl: 86400 }).catch(() => { });
+        await gsLog("telegram", "رفع برقية رقم " + L.t.no + " للقيادة العليا — " + subject, req.user.id, name, L.t.no);
+        res.json({ ok: true });
+    } catch (e) { console.error("❌ tg forward:", e.message); res.status(500).json({ error: "تعذر الرفع" }); }
+});
+async function gsResolveRecipients(t) {
+    const set = new Set();
+    const nonMedia = Object.keys(CONFIG.SECTORS).filter(k => k !== "media");
+    const sectors = t.all ? nonMedia : (Array.isArray(t.sectors) ? t.sectors : []).filter(k => nonMedia.includes(k));
+    if (sectors.length) (await Account.find({ status: "approved", sector: { $in: sectors } }, { uid: 1 }).lean()).forEach(a => set.add(a.uid));
+    if (t.all || t.officers) (await Account.find({ status: "approved", isOfficer: true }, { uid: 1 }).lean()).forEach(a => set.add(a.uid));
+    (Array.isArray(t.uids) ? t.uids : []).slice(0, 200).forEach(u => { if (u) set.add(String(u)); });
+    return Array.from(set).slice(0, 3000);
+}
+app.get("/api/gs/decisions", gsAuth, async (req, res) => {
+    const list = await GsDecision.aggregate([
+        { $sort: { createdAt: -1 } }, { $limit: 80 },
+        { $project: { no: 1, kind: 1, title: 1, body: 1, status: 1, source: 1, fromName: 1, issuedAt: 1, issuedByName: 1, createdAt: 1, targets: 1, total: { $size: { $ifNull: ["$recipients", []] } }, read: { $size: { $filter: { input: { $ifNull: ["$recipients", []] }, as: "r", cond: { $ne: ["$$r.readAt", null] } } } } } },
+    ]);
+    res.json({ list: list.map(d => Object.assign({}, d, { id: String(d._id), _id: undefined })) });
+});
+app.get("/api/gs/decisions/:id/readers", gsAuth, async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+    const d = await GsDecision.findById(req.params.id, { recipients: 1, title: 1, no: 1 }).lean();
+    if (!d) return res.status(404).json({ error: "غير موجود" });
+    const rec = d.recipients || [];
+    res.json({ title: d.title, no: d.no, read: rec.filter(r => r.readAt).map(r => ({ name: r.name, at: r.readAt })), unread: rec.filter(r => !r.readAt).map(r => ({ name: r.name })) });
+});
+app.post("/api/gs/decisions/issue", gsAuth, async (req, res) => {
+    try {
+        const b = req.body || {};
+        const kind = b.kind === "circular" ? "circular" : "decision";
+        const title = String(b.title || "").trim().slice(0, 120), body = String(b.body || "").trim().slice(0, 4000);
+        if (title.length < 3 || body.length < 5) return res.status(400).json({ error: "اكتب عنوان ونص القرار" });
+        const targets = { all: !!(b.targets && b.targets.all), sectors: (b.targets && b.targets.sectors) || [], officers: !!(b.targets && b.targets.officers), uids: (b.targets && b.targets.uids) || [] };
+        const uids = await gsResolveRecipients(targets);
+        if (!uids.length) return res.status(400).json({ error: "حدد جهة أو أشخاص يوصلهم القرار" });
+        const names = await mediaNames(uids);
+        const recipients = uids.map(u => ({ uid: u, name: names[u] || u, readAt: null }));
+        const name = await mediaName(req.user.id);
+        const no = await gsNextNo("decision");
+        let d = null, source = "gs";
+        if (b.incomingId && mongoose.Types.ObjectId.isValid(b.incomingId)) {
+            d = await GsDecision.findOneAndUpdate({ _id: b.incomingId, status: "incoming" }, { $set: { kind, title, body, targets, no, status: "issued", issuedAt: new Date(), issuedById: req.user.id, issuedByName: name, recipients } }, { new: true });
+            if (d) source = d.source;
+        }
+        if (!d) d = await GsDecision.create({ no, kind, title, body, status: "issued", source, fromId: req.user.id, fromName: name, targets, issuedAt: new Date(), issuedById: req.user.id, issuedByName: name, recipients });
+        flNotifyMany(uids, { title: CONFIG.SITE_NAME, body: "📜 " + (kind === "circular" ? "تعميم" : "قرار") + " جديد من الإدارة العامة للأمن العام: " + title, tag: "gs-dec-" + d._id, ttl: 86400 * 3 }).catch(() => { });
+        await gsLog("decision", "إصدار " + (kind === "circular" ? "تعميم" : "قرار") + " رقم " + no + " — " + title + " (" + uids.length + " مستلم)", req.user.id, name, no);
+        res.json({ ok: true, no, recipients: uids.length });
+    } catch (e) { console.error("❌ gs issue:", e.message); res.status(500).json({ error: "تعذر إصدار القرار" }); }
+});
+app.delete("/api/gs/decisions/:id", gsAuth, async (req, res) => {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) return res.status(404).json({ error: "غير موجود" });
+    const r = await GsDecision.deleteOne({ _id: req.params.id, status: "incoming" });
+    res.json({ ok: !!(r.deletedCount) });
+});
+app.get("/api/gs/find", gsAuth, async (req, res) => {
+    const q = String(req.query.q || "").trim().slice(0, 40);
+    if (!q) return res.json({ list: [] });
+    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const list = await Personnel.find({ registeredName: re }, { discord: 1, registeredName: 1, rank: 1, unit: 1 }).limit(15).lean();
+    res.json({ list: list.map(p => ({ id: p.discord, name: p.registeredName, rank: p.rank, unit: p.unit })) });
+});
+app.get("/api/gs/people", gsAuth, async (req, res) => {
+    const q = String(req.query.q || "").trim().slice(0, 40);
+    const accs = await Account.find({ status: "approved", sector: { $in: GS_SECTOR_KEYS } }, { uid: 1, sector: 1 }).lean();
+    const secOf = {}; accs.forEach(a => { secOf[a.uid] = a.sector; });
+    const ids = Object.keys(secOf);
+    if (!ids.length) return res.json({ list: [] });
+    const cond = { discord: { $in: ids } };
+    if (q) { const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"); cond.$or = [{ registeredName: re }, { unit: re }, { discordTag: re }, { cardNumber: re }]; }
+    const list = await Personnel.find(cond, { registeredName: 1, rank: 1, unit: 1, points: 1, leaveBalance: 1, warnings: 1, isBlocked: 1, cardNumber: 1, discord: 1 }).sort({ points: -1 }).limit(40).lean();
+    const at = await AttStatus.find({ uid: { $in: list.map(p => p.discord) } }, { uid: 1, status: 1 }).lean();
+    const inSet = new Set(at.filter(a => a.status === "in").map(a => a.uid));
+    res.json({ list: list.map(p => ({ name: p.registeredName, rank: p.rank, unit: p.unit, sector: CONFIG.SECTORS[secOf[p.discord]] || "-", points: p.points || 0, leave: p.leaveBalance == null ? null : p.leaveBalance, warns: (p.warnings || []).length, blocked: !!p.isBlocked, card: p.cardNumber || "-", inNow: inSet.has(p.discord) })) });
+});
+app.get("/api/gs/top", gsAuth, async (req, res) => {
+    const out = [];
+    for (const k of GS_SECTOR_KEYS) {
+        const ids = (await getSectorMemberIds(k)) || [];
+        const list = ids.length ? await Personnel.find({ discord: { $in: ids } }, { registeredName: 1, rank: 1, unit: 1, points: 1 }).sort({ points: -1 }).limit(5).lean() : [];
+        out.push({ key: k, label: CONFIG.SECTORS[k], list: list.map(p => ({ name: p.registeredName || "-", rank: p.rank, unit: p.unit, points: p.points || 0 })) });
+    }
+    res.json({ sectors: out });
+});
+app.get("/api/gs/log", gsAuth, async (req, res) => {
+    const list = await GsLog.find().sort({ createdAt: -1 }).limit(100).lean();
+    res.json({ list: list.map(l => ({ kind: l.kind, text: l.text, by: l.byName, at: l.createdAt })) });
+});
+
+// ───────── تعيين قيادة الإدارة العامة (كبار المسؤولين) ─────────
+function gsLeadView(settings) {
+    const g = (settings && settings.generalSecurity) || {};
+    return { commander: g.commanderId ? { id: g.commanderId, name: g.commanderName } : null, deputy: g.deputyId ? { id: g.deputyId, name: g.deputyName } : null, members: (g.members || []).map(m => ({ id: m.id, name: m.name })) };
+}
+app.get("/api/senior/gs", ensureSeniorAdmin, async (req, res) => { res.json(gsLeadView(await getSettings())); });
+app.post("/api/senior/gs/assign", ensureSeniorAdmin, async (req, res) => {
+    const { role, discordId } = req.body || {};
+    if (!["commander", "deputy", "member"].includes(role)) return res.status(400).json({ error: "دور غير معروف" });
+    if (!discordId || !String(discordId).trim()) return res.status(400).json({ error: "حدد الشخص" });
+    const person = await Personnel.findOne({ discord: String(discordId).trim() });
+    if (!person || !person.registeredName) return res.status(400).json({ error: "لازم يكون هذا الشخص مسجل بالموقع (أكمل بياناته) قبل تعيينه" });
+    const s = await getSettings();
+    if (!s.generalSecurity) s.generalSecurity = {};
+    const name = person.registeredName || person.discordTag || person.discord;
+    if (role === "member") {
+        const arr = s.generalSecurity.members || [];
+        if (arr.some(m => m.id === person.discord)) return res.status(400).json({ error: "هذا الشخص معيّن بالفعل" });
+        if (arr.length >= 30) return res.status(400).json({ error: "وصلت للحد الأقصى (30 عضو)" });
+        arr.push({ id: person.discord, name });
+        s.generalSecurity.members = arr;
+    } else { s.generalSecurity[role + "Id"] = person.discord; s.generalSecurity[role + "Name"] = name; }
+    s.markModified("generalSecurity");
+    await s.save();
+    await logEvent({ action: "تعيين الإدارة العامة للأمن العام", discordId: person.discord, discordTag: person.discordTag, actorId: req.user.id, actorTag: req.user.username, details: (role === "commander" ? "قائد" : role === "deputy" ? "نائب" : "عضو إدارة") + " — " + name });
+    res.json({ ok: true, lead: gsLeadView(s) });
+});
+app.post("/api/senior/gs/remove", ensureSeniorAdmin, async (req, res) => {
+    const { role, discordId } = req.body || {};
+    if (!["commander", "deputy", "member"].includes(role)) return res.status(400).json({ error: "دور غير معروف" });
+    const s = await getSettings();
+    if (!s.generalSecurity) return res.json({ ok: true });
+    let removed = "-";
+    if (role === "member") {
+        const arr = s.generalSecurity.members || [];
+        const hit = arr.find(m => m.id === discordId);
+        removed = hit ? hit.name : "-";
+        s.generalSecurity.members = arr.filter(m => m.id !== discordId);
+    } else { removed = s.generalSecurity[role + "Name"] || "-"; s.generalSecurity[role + "Id"] = null; s.generalSecurity[role + "Name"] = null; }
+    s.markModified("generalSecurity");
+    await s.save();
+    await logEvent({ action: "إزالة من الإدارة العامة للأمن العام", actorId: req.user.id, actorTag: req.user.username, details: role + " — " + removed });
+    res.json({ ok: true, lead: gsLeadView(s) });
+});
+
+
+const GS_CLIENT_JS = String.raw`
+/* ===== 📨 البرقيات + 📜 القرارات + 🛡️ الإدارة العامة للأمن العام ===== */
+var TGS = { me: null, tab: 'new', back: 'renderTgPage()', files: [] };
+var GSS = { tab: 'ov', ov: null, filter: '' };
+function tgCss() {
+    if (document.getElementById('tg-css')) return;
+    var s = document.createElement('style'); s.id = 'tg-css';
+    s.textContent = '.tg-tabs{display:flex;gap:6px;overflow-x:auto;padding:4px 0 10px}' +
+        '.tg-tab{flex:0 0 auto;border:1px solid var(--border,#334155);background:var(--panel,#0f172a);color:#e5e7eb;padding:8px 12px;border-radius:10px;font-size:13px;cursor:pointer;white-space:nowrap}' +
+        '.tg-tab.on{background:linear-gradient(135deg,#0369a1,#1d4ed8);border-color:transparent;color:#fff}' +
+        '.tg-pill{display:inline-block;padding:2px 8px;border-radius:20px;font-size:11px;background:#334155;color:#e2e8f0}' +
+        '.tg-pill.new{background:#78350f;color:#fde68a}.tg-pill.review{background:#1e3a8a;color:#bfdbfe}.tg-pill.forwarded{background:#581c87;color:#e9d5ff}.tg-pill.answered{background:#14532d;color:#86efac}.tg-pill.closed{background:#374151;color:#9ca3af}' +
+        '.tg-imp-urgent{color:#fbbf24}.tg-imp-critical{color:#f87171;font-weight:bold}' +
+        '.tg-dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ef4444;margin-inline-start:6px}' +
+        '.tg-bub{border-radius:12px;padding:8px 12px;margin:6px 0;max-width:92%;font-size:14px;white-space:pre-wrap;word-break:break-word}' +
+        '.tg-bub.sender{background:#1e3a8a;margin-inline-end:auto}.tg-bub.gs{background:#065f46;margin-inline-start:auto}.tg-bub.hc{background:#581c87;margin-inline-start:auto;border:1px solid #a855f7}.tg-bub.system{background:#1f2937;color:#9ca3af;font-size:12px;text-align:center;margin:6px auto}' +
+        '.tg-official{white-space:pre-wrap;line-height:2;font-size:14px;border:1px solid var(--border,#334155);border-radius:10px;padding:12px;background:rgba(255,255,255,.03)}' +
+        '.tg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}.tg-stat{border:1px solid var(--border,#334155);border-radius:10px;padding:10px;text-align:center}.tg-stat b{display:block;font-size:20px}.tg-stat span{font-size:12px;color:var(--muted,#94a3b8)}' +
+        '.tg-thumbs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.tg-thumbs img{width:90px;height:90px;object-fit:cover;border-radius:8px;border:1px solid var(--border,#334155)}';
+    document.head.appendChild(s);
+}
+function tgDate(d) { try { return new Date(d).toLocaleString('ar-SA', { dateStyle: 'short', timeStyle: 'short' }); } catch (e) { return ''; } }
+function tgStatusPill(st, label) { return '<span class="tg-pill ' + spEsc(st) + '">' + spEsc(label || st) + '</span>'; }
+function tgImpHtml(imp, label) { return '<span class="tg-imp-' + spEsc(imp) + '">' + spEsc(label) + '</span>'; }
+function tgImpOpts(sel) { return [['normal', 'عادية'], ['urgent', 'عاجلة'], ['critical', 'عاجلة جداً']].map(function (o) { return '<option value="' + o[0] + '"' + (o[0] === sel ? ' selected' : '') + '>' + o[1] + '</option>'; }).join(''); }
+function tgBody(h) { var b = document.getElementById('tg-body'); if (b) b.innerHTML = h; return b; }
+function tgErr(e) { tgBody('<div class="card" style="color:#f87171;">' + spEsc(e && e.message ? e.message : String(e)) + '</div>'); }
+
+/* ---------- التسجيل الصوتي ---------- */
+var TV = { rec: null, stream: null, chunks: [], mime: '', t0: 0, timer: null, blob: null, dur: 0, boxId: 'tv-box' };
+function tvReset() {
+    try { if (TV.rec && TV.rec.state !== 'inactive') { TV.rec.onstop = null; TV.rec.stop(); } } catch (e) { }
+    try { if (TV.stream) TV.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { }
+    if (TV.timer) clearInterval(TV.timer);
+    TV = { rec: null, stream: null, chunks: [], mime: '', t0: 0, timer: null, blob: null, dur: 0, boxId: 'tv-box' };
+}
+function tvPaint() {
+    var box = document.getElementById(TV.boxId); if (!box) return;
+    if (TV.rec) box.innerHTML = '<div class="row" style="gap:10px;justify-content:flex-start;"><span class="sp-rec-dot"></span><b id="tv-t">0:00</b><button class="btn danger sm" onclick="tvStop()">⏹️ إيقاف</button></div>';
+    else if (TV.blob) box.innerHTML = '<audio controls style="width:100%;" src="' + URL.createObjectURL(TV.blob) + '"></audio><div class="row" style="gap:8px;justify-content:flex-start;margin-top:6px;"><span style="color:#4ade80;font-size:13px;">✅ تسجيل جاهز (' + TV.dur + ' ث)</span><button class="btn gray sm" onclick="tvAgain()">🔁 إعادة</button></div>';
+    else box.innerHTML = '<button class="btn gray sm" onclick="tvStart()">🎙️ تسجيل صوتي</button>';
+}
+function tvAgain() { var b = TV.boxId; tvReset(); TV.boxId = b; tvPaint(); }
+async function tvStart() {
+    if (!spVoiceSupported()) return toast('متصفحك ما يدعم تسجيل الصوت');
+    var stream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+    catch (e) { return toast('اسمح للمايك من إعدادات المتصفح'); }
+    var mime = spVoicePickMime(), rec;
+    try { rec = mime ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 32000 }) : new MediaRecorder(stream); }
+    catch (e) { stream.getTracks().forEach(function (t) { t.stop(); }); return toast('تعذر بدء التسجيل'); }
+    TV.stream = stream; TV.rec = rec; TV.chunks = []; TV.blob = null;
+    TV.mime = String(rec.mimeType || mime || 'audio/webm').split(';')[0];
+    rec.ondataavailable = function (e) { if (e.data && e.data.size) TV.chunks.push(e.data); };
+    rec.onstop = function () {
+        var dur = (Date.now() - TV.t0) / 1000;
+        try { TV.stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { }
+        if (TV.timer) { clearInterval(TV.timer); TV.timer = null; }
+        TV.rec = null;
+        if (dur < 1 || !TV.chunks.length) { TV.chunks = []; toast('التسجيل قصير'); return tvPaint(); }
+        var blob = new Blob(TV.chunks, { type: TV.mime }); TV.chunks = [];
+        if (blob.size > 3.8 * 1024 * 1024) { toast('التسجيل كبير، قصّر'); return tvPaint(); }
+        TV.blob = blob; TV.dur = Math.max(1, Math.round(dur)); tvPaint();
+    };
+    TV.t0 = Date.now(); rec.start(250);
+    TV.timer = setInterval(function () {
+        var el = document.getElementById('tv-t'); if (el) el.textContent = spFmtDur((Date.now() - TV.t0) / 1000);
+        if (Date.now() - TV.t0 > 120000) tvStop();
+    }, 200);
+    tvPaint();
+}
+function tvStop() { try { if (TV.rec && TV.rec.state !== 'inactive') TV.rec.stop(); } catch (e) { } }
+async function tvPayload() {
+    if (!TV.blob) return {};
+    var b64 = await exBlobToB64(TV.blob);
+    return { audio: b64, audioMime: TV.mime, audioDuration: TV.dur };
+}
+function tvHtml() { return '<div id="tv-box" style="margin:8px 0;"></div>'; }
+async function tgPickImages(inputId) {
+    var el = document.getElementById(inputId), out = [];
+    if (!el || !el.files) return out;
+    var n = Math.min(el.files.length, 4);
+    for (var i = 0; i < n; i++) out.push(await exCompress(el.files[i], 1280, 0.7));
+    return out;
+}
+
+/* ---------- صفحة البرقيات والقرارات (للجميع) ---------- */
+async function renderTgPage(tab) {
+    tgCss(); tvReset();
+    document.getElementById('app').innerHTML = '<div class="card row"><h2>📨 البرقيات والقرارات</h2><button class="btn gray sm" onclick="renderDashboard()">رجوع للوحتي</button></div>' +
+        '<div id="tg-tabs" class="tg-tabs"></div><div id="tg-body"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
+    try { TGS.me = await api('/api/tg/me', { noLock: true }); } catch (e) { return tgErr(e); }
+    var t = tgTabsList();
+    TGS.tab = (tab && t.some(function (x) { return x[0] === tab; })) ? tab : t[0][0];
+    tgPaintTabs(); tgLoad();
+}
+function tgTabsList() {
+    var m = TGS.me || {}, t = [];
+    if (m.canSubmit) t.push(['new', '✍️ برقية جديدة'], ['mine', '📋 برقياتي']);
+    if (m.isHC) t.push(['hcin', '⭐ واردة من الأمن العام'], ['hcdec', '📜 قرار للأمن العام']);
+    t.push(['dec', '📜 القرارات والتعاميم']);
+    return t;
+}
+function tgPaintTabs() {
+    var el = document.getElementById('tg-tabs'); if (!el) return;
+    el.innerHTML = tgTabsList().map(function (t) { return '<button class="tg-tab' + (t[0] === TGS.tab ? ' on' : '') + '" data-t="' + t[0] + '" onclick="tgGo(this.dataset.t)">' + t[1] + '</button>'; }).join('');
+}
+function tgGo(t) { TGS.tab = t; tgPaintTabs(); tgLoad(); }
+function tgLoad() {
+    var t = TGS.tab; tvReset();
+    tgBody('<div class="card center" style="color:var(--muted);">جارِ التحميل...</div>');
+    if (t === 'new') return tgNewForm();
+    if (t === 'mine') return tgMine();
+    if (t === 'dec') return tgDecisions();
+    if (t === 'hcin') return tgHcList();
+    if (t === 'hcdec') return tgHcDecForm();
+}
+function tgNewForm() {
+    var m = TGS.me.me || {};
+    tgBody('<div class="card"><h3>🎖️ تذكرة رفع برقية رسمية</h3>' +
+        '<div style="font-size:13px;color:var(--muted);margin-bottom:8px;">الجهة المرفوع إليها: <b>الإدارة العامة للأمن العام</b></div>' +
+        '<div class="card" style="margin:0 0 10px;font-size:13px;">مقدم البرقية (تلقائي): <b>' + spEsc(m.name) + '</b> • ' + spEsc(m.rank) + ' • ' + spEsc(m.sectorLabel) + ' • الكود: ' + spEsc(m.code) + '</div>' +
+        '<label>موضوع البرقية</label><input id="tg-subject" maxlength="120" placeholder="مثال: طلب نقل / بلاغ عن تجاوز / اقتراح تطويري">' +
+        '<label>درجة الأهمية</label><select id="tg-imp">' + tgImpOpts('normal') + '</select>' +
+        '<label>نص البرقية (اذكر الموضوع بالتفصيل)</label><textarea id="tg-text" rows="7" maxlength="4000" placeholder="اكتب تفاصيل الموضوع بشكل دقيق، وراح تنرسل بصيغة رسمية تلقائياً لقيادة الإدارة العامة للأمن العام"></textarea>' +
+        '<label>مرفقات / أدلة (صور — اختياري، حد أقصى 4)</label><input type="file" id="tg-files" accept="image/*" multiple>' +
+        '<label style="display:flex;gap:8px;align-items:center;margin-top:10px;"><input type="checkbox" id="tg-oath" style="width:auto;"> أعتمد هذه البرقية وأقر بصحة ما ورد فيها (اسمي وتاريخ الرفع يتسجلون تلقائياً كتوقيع)</label>' +
+        '<div style="font-size:12px;color:var(--gold-soft,#fbbf24);margin:8px 0;">📌 تنويه: وضّح موضوع البرقية بشكل دقيق لضمان مراجعتها من الجهة المختصة. وبعد الرفع تقدر الإدارة تتواصل معك كتابةً أو صوتياً من نفس البرقية.</div>' +
+        '<button class="btn" id="tg-send" onclick="tgSubmit()">📨 رفع البرقية</button></div>');
+}
+async function tgSubmit() {
+    var subject = document.getElementById('tg-subject').value.trim(), body = document.getElementById('tg-text').value.trim();
+    if (subject.length < 3) return toast('اكتب موضوع البرقية');
+    if (body.length < 10) return toast('اكتب تفاصيل البرقية');
+    if (!document.getElementById('tg-oath').checked) return toast('لازم تعتمد البرقية');
+    var btn = document.getElementById('tg-send'); if (btn) btn.disabled = true;
+    try {
+        var atts = await tgPickImages('tg-files');
+        var r = await api('/api/tg/submit', { method: 'POST', body: JSON.stringify({ subject: subject, importance: document.getElementById('tg-imp').value, body: body, atts: atts, oath: true }) });
+        toast('✅ انرفعت برقيتك رقم ' + r.no);
+        renderTgPage('mine');
+    } catch (e) { toast(e.message); if (btn) btn.disabled = false; }
+}
+function tgRowHtml(t, role) {
+    var unread = role === 'owner' ? t.unreadSender : t.unreadGs;
+    return '<div class="card" style="margin:0 0 8px;cursor:pointer;" data-id="' + t.id + '" data-role="' + role + '" onclick="tgOpen(this.dataset.id, this.dataset.role)">' +
+        '<div class="row"><b>#' + t.no + ' — ' + spEsc(t.subject) + (unread ? '<span class="tg-dot"></span>' : '') + '</b>' + tgStatusPill(t.status, t.statusLabel) + '</div>' +
+        '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' + (role !== 'owner' ? spEsc(t.name) + ' • ' + spEsc(t.rank) + ' • ' + spEsc(t.sectorLabel) + ' • ' : '') + tgImpHtml(t.importance, t.impLabel) + ' • ' + tgDate(t.createdAt) + '</div></div>';
+}
+async function tgMine() {
+    try {
+        var m = TGS.me;
+        tgBody((m.mine || []).map(function (t) { return tgRowHtml(t, 'owner'); }).join('') || '<div class="card center" style="color:var(--muted);">ما رفعت أي برقية بعد</div>');
+    } catch (e) { tgErr(e); }
+}
+async function tgHcList() {
+    try {
+        var r = await api('/api/tg/hc/list', { noLock: true });
+        tgBody((r.list || []).map(function (t) { return tgRowHtml(t, 'hc'); }).join('') || '<div class="card center" style="color:var(--muted);">ما وصلت أي برقية من الإدارة العامة بعد</div>');
+    } catch (e) { tgErr(e); }
+}
+function tgHcDecForm() {
+    tgBody('<div class="card"><h3>📜 قرار / تعميم من القيادة العليا للإدارة العامة للأمن العام</h3>' +
+        '<div style="font-size:13px;color:var(--muted);margin-bottom:8px;">يوصل للإدارة العامة وهي تصدره رسمياً وتوجهه للمعنيين.</div>' +
+        '<label>النوع</label><select id="hd-kind"><option value="decision">قرار</option><option value="circular">تعميم</option></select>' +
+        '<label>العنوان</label><input id="hd-title" maxlength="120">' +
+        '<label>نص القرار</label><textarea id="hd-body" rows="6" maxlength="4000"></textarea>' +
+        '<button class="btn" onclick="tgHcDecSend()">إرسال للإدارة العامة</button></div>');
+}
+async function tgHcDecSend() {
+    try {
+        await api('/api/tg/hc/decisions', { method: 'POST', body: JSON.stringify({ kind: document.getElementById('hd-kind').value, title: document.getElementById('hd-title').value, body: document.getElementById('hd-body').value }) });
+        toast('✅ وصل القرار للإدارة العامة'); tgHcDecForm();
+    } catch (e) { toast(e.message); }
+}
+async function tgDecisions() {
+    try {
+        var r = await api('/api/tg/decisions/mine', { noLock: true });
+        tgBody((r.list || []).map(function (d) {
+            return '<div class="card" style="margin:0 0 8px;"><div class="row" style="cursor:pointer;" data-id="' + d.id + '" onclick="tgDecToggle(this.dataset.id)">' +
+                '<b>' + (d.kind === 'circular' ? '📢 تعميم' : '📜 قرار') + ' #' + (d.no || '-') + ' — ' + spEsc(d.title) + (d.readAt ? '' : '<span class="tg-dot" id="dd-dot-' + d.id + '"></span>') + '</b><span style="font-size:12px;color:var(--muted);">' + tgDate(d.issuedAt) + '</span></div>' +
+                '<div id="dd-' + d.id + '" style="display:none;margin-top:8px;"><div class="tg-official">' + spEsc(d.official) + '</div></div></div>';
+        }).join('') || '<div class="card center" style="color:var(--muted);">ما وصلك أي قرار أو تعميم</div>');
+    } catch (e) { tgErr(e); }
+}
+async function tgDecToggle(id) {
+    var el = document.getElementById('dd-' + id); if (!el) return;
+    var open = el.style.display === 'none'; el.style.display = open ? 'block' : 'none';
+    if (open) {
+        var dot = document.getElementById('dd-dot-' + id);
+        if (dot) { try { await api('/api/tg/decisions/' + id + '/read', { method: 'POST', body: '{}', noLock: true }); dot.parentNode.removeChild(dot); } catch (e) { } }
+    }
+}
+
+/* ---------- تفاصيل البرقية (مقدم / إدارة / قيادة عليا) ---------- */
+async function tgOpen(id, role) {
+    tgCss(); tvReset();
+    var back = role === 'owner' ? "renderTgPage('mine')" : role === 'hc' ? "renderTgPage('hcin')" : "renderGsPanel('tg')";
+    TGS.back = back;
+    document.getElementById('app').innerHTML = '<div class="card row"><h2>📨 برقية</h2><button class="btn gray sm" onclick="' + back + '">رجوع</button></div><div id="tg-d"><div class="card center" style="color:var(--muted);">جارِ التحميل...</div></div>';
+    tgDetail(id);
+}
+async function tgDetail(id) {
+    var box = document.getElementById('tg-d'); if (!box) return;
+    var r;
+    try { r = await api('/api/tg/' + id, { noLock: true }); } catch (e) { box.innerHTML = '<div class="card" style="color:#f87171;">' + spEsc(e.message) + '</div>'; return; }
+    var t = r.tg, role = r.role, h = '';
+    h += '<div class="card"><div class="row"><h3>#' + t.no + ' — ' + spEsc(t.subject) + '</h3>' + tgStatusPill(t.status, t.statusLabel) + '</div>' +
+        '<div style="font-size:13px;color:var(--muted);">من: <b style="color:#e5e7eb;">' + spEsc(t.name) + '</b> • ' + spEsc(t.rank) + ' • ' + spEsc(t.sectorLabel) + ' • الكود: ' + spEsc(t.code) + '<br>الأهمية: ' + tgImpHtml(t.importance, t.impLabel) + ' • ' + tgDate(t.createdAt) + (t.handledByName ? ' • المتابع: ' + spEsc(t.handledByName) : '') + '</div>' +
+        '<details style="margin-top:10px;"><summary style="cursor:pointer;">📄 النص الرسمي للبرقية</summary><div class="tg-official" style="margin-top:8px;">' + spEsc(t.official) + '</div></details>' +
+        (t.atts.length ? '<div class="tg-thumbs">' + t.atts.map(function (a) { return '<a href="/api/tg/' + t.id + '/att/' + a.i + '" target="_blank"><img src="/api/tg/' + t.id + '/att/' + a.i + '"></a>'; }).join('') + '</div>' : '') + '</div>';
+    if (t.fwd && role !== 'owner') {
+        h += '<div class="card"><b>⭐ مرفوعة للقيادة العليا</b> <span style="font-size:12px;color:var(--muted);">بواسطة ' + spEsc(t.fwd.byName) + ' • ' + tgDate(t.fwd.at) + '</span>' +
+            '<details style="margin-top:8px;"><summary style="cursor:pointer;">📄 نص الرفع للقيادة العليا</summary><div class="tg-official" style="margin-top:8px;">' + spEsc(t.fwdOfficial) + '</div></details>' +
+            (t.fwd.atts && t.fwd.atts.length ? '<div class="tg-thumbs">' + t.fwd.atts.map(function (a) { return '<a href="/api/tg/' + t.id + '/att/' + a.i + '?src=fwd" target="_blank"><img src="/api/tg/' + t.id + '/att/' + a.i + '?src=fwd"></a>'; }).join('') + '</div>' : '') + '</div>';
+    }
+    h += '<div class="card"><b>💬 المحادثة</b><div id="tg-thread" style="margin-top:8px;">' + (t.messages.length ? t.messages.map(function (m) {
+        return '<div class="tg-bub ' + spEsc(m.side) + '">' + (m.side !== 'system' ? '<div style="font-size:11px;opacity:.8;margin-bottom:3px;">' + spEsc(m.name) + ' • ' + spEsc(m.role) + (m.hcLabel ? ' • ' + spEsc(m.hcLabel) : '') + '</div>' : '') +
+            (m.text ? spEsc(m.text) : '') + (m.hasAudio ? '<audio controls preload="none" style="width:100%;margin-top:6px;" src="/api/tg/' + t.id + '/audio/' + m.i + '"></audio>' : '') +
+            '<div style="font-size:10px;opacity:.6;margin-top:3px;">' + tgDate(m.at) + '</div></div>';
+    }).join('') : '<div style="color:var(--muted);font-size:13px;">ما فيه ردود لين الحين</div>') + '</div></div>';
+    if (role === 'gs' && t.status !== 'closed') {
+        h += '<div class="card"><div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-start;">' +
+            (t.status === 'new' ? '<button class="btn sm" onclick="tgSetStatus(\'' + t.id + '\',\'review\')">✋ استلام للمراجعة</button>' : '') +
+            (t.status !== 'forwarded' ? '<button class="btn sm" style="background:#6d28d9;color:#fff;" onclick="tgForwardForm(\'' + t.id + '\')">⭐ رفع للقيادة العليا</button>' : '') +
+            '<button class="btn danger sm" onclick="tgSetStatus(\'' + t.id + '\',\'closed\')">🔒 إغلاق</button></div></div>';
+    }
+    if (role === 'hc' && (t.status === 'forwarded' || t.status === 'answered')) {
+        h += '<div class="card"><b>⭐ رد القيادة العليا</b><label>نوع الرد</label><select id="tg-hcres"><option value="approved">✅ موافقة</option><option value="rejected">❌ رفض</option><option value="directive">📌 توجيه</option></select>' +
+            '<textarea id="tg-msg" rows="3" placeholder="اكتب الرد..." style="margin-top:8px;"></textarea>' + tvHtml() +
+            '<button class="btn" onclick="tgHcReply(\'' + t.id + '\')">إرسال الرد</button></div>';
+    } else if (role !== 'hc' && t.status !== 'closed') {
+        h += '<div class="card"><textarea id="tg-msg" rows="3" placeholder="' + (role === 'gs' ? 'اكتب ردك على مقدم البرقية...' : 'اكتب رسالة للإدارة العامة...') + '"></textarea>' + tvHtml() +
+            '<div class="row" style="gap:6px;justify-content:flex-start;flex-wrap:wrap;"><button class="btn sm" onclick="tgSendMsg(\'' + t.id + '\',\'\')">إرسال</button>' +
+            (role === 'gs' ? '<button class="btn sm gray" onclick="tgSendMsg(\'' + t.id + '\',\'answered\')">إرسال + تم الرد</button><button class="btn sm danger" onclick="tgSendMsg(\'' + t.id + '\',\'closed\')">إرسال + إغلاق</button>' : '') + '</div></div>';
+    }
+    box.innerHTML = h;
+    TV.boxId = 'tv-box'; tvPaint();
+    var th = document.getElementById('tg-thread'); if (th && th.lastElementChild) th.lastElementChild.scrollIntoView({ block: 'nearest' });
+}
+async function tgSendMsg(id, finish) {
+    var text = (document.getElementById('tg-msg') || {}).value || '';
+    try {
+        var au = await tvPayload();
+        if (!text.trim() && !au.audio) return toast('اكتب رسالة أو سجّل صوت');
+        await api('/api/tg/' + id + '/message', { method: 'POST', body: JSON.stringify(Object.assign({ text: text, finish: finish }, au)) });
+        tvReset(); tgDetail(id);
+    } catch (e) { toast(e.message); }
+}
+async function tgHcReply(id) {
+    var text = (document.getElementById('tg-msg') || {}).value || '';
+    try {
+        var au = await tvPayload();
+        if (!text.trim() && !au.audio) return toast('اكتب الرد أو سجّل صوت');
+        await api('/api/tg/' + id + '/hc-reply', { method: 'POST', body: JSON.stringify(Object.assign({ text: text, result: document.getElementById('tg-hcres').value }, au)) });
+        toast('✅ انرسل الرد'); tvReset(); tgDetail(id);
+    } catch (e) { toast(e.message); }
+}
+async function tgSetStatus(id, status) {
+    if (status === 'closed' && !(await confirmModal('متأكد تبي تغلق هذي البرقية؟'))) return;
+    try { await api('/api/gs/telegrams/' + id + '/status', { method: 'POST', body: JSON.stringify({ status: status }) }); tgDetail(id); }
+    catch (e) { toast(e.message); }
+}
+async function tgForwardForm(id) {
+    var r;
+    try { r = await api('/api/tg/' + id, { noLock: true }); } catch (e) { return toast(e.message); }
+    var t = r.tg;
+    mdModal('<h3>⭐ رفع برقية للقيادة العليا</h3>' +
+        '<div style="font-size:13px;color:var(--muted);margin-bottom:6px;">المرفوع من: <b>الإدارة العامة للأمن العام</b> (اسمك وتاريخ الرفع يتسجلون تلقائياً)<br>الجهة المرفوع إليها: <b>القيادة العليا</b><br>نص البرقية الأصلية يرفق تلقائياً مع بيانات مقدمها.</div>' +
+        '<label>موضوع البرقية</label><input id="fw-subject" maxlength="120" value="' + spEsc(t.subject) + '">' +
+        '<label>درجة الأهمية</label><select id="fw-imp">' + tgImpOpts(t.importance) + '</select>' +
+        '<label>ملخص الإدارة العامة (اختياري)</label><textarea id="fw-body" rows="3" maxlength="3000" placeholder="خلاصة الموضوع باختصار"></textarea>' +
+        '<label>توصية الإدارة العامة</label><textarea id="fw-rec" rows="3" maxlength="2000" placeholder="مثال: نوصي بالموافقة / نرفعها لسعادتكم للتوجيه"></textarea>' +
+        '<label>مرفقات إضافية (صور — اختياري)</label><input type="file" id="fw-files" accept="image/*" multiple>' +
+        '<div class="row" style="gap:8px;margin-top:10px;"><button class="btn" onclick="tgForwardSend(\'' + id + '\')">رفع</button><button class="btn gray" onclick="mdModalClose()">إلغاء</button></div>');
+}
+async function tgForwardSend(id) {
+    var rec = document.getElementById('fw-rec').value.trim();
+    if (rec.length < 3) return toast('اكتب توصية الإدارة العامة');
+    if (!(await confirmModal('متأكد تبي ترفع هذي البرقية للقيادة العليا؟'))) return;
+    try {
+        var atts = await tgPickImages('fw-files');
+        await api('/api/gs/telegrams/' + id + '/forward', { method: 'POST', body: JSON.stringify({ subject: document.getElementById('fw-subject').value, importance: document.getElementById('fw-imp').value, body: document.getElementById('fw-body').value, recommendation: rec, atts: atts }) });
+        mdModalClose(); toast('✅ انرفعت للقيادة العليا'); tgDetail(id);
+    } catch (e) { toast(e.message); }
+}
+
+/* ---------- لوحة الإدارة العامة للأمن العام ---------- */
+function gsTabsList() { return [['ov', '📊 نظرة عامة'], ['tg', '📨 البرقيات'], ['dec', '📜 القرارات والتعاميم'], ['ppl', '👥 الأفراد'], ['top', '🏆 الأفضل'], ['log', '🧾 السجل']]; }
+async function renderGsPanel(tab) {
+    tgCss(); tvReset();
+    document.getElementById('app').innerHTML = '<div class="card row"><h2>🛡️ الإدارة العامة للأمن العام</h2><button class="btn gray sm" onclick="renderDashboard()">رجوع للوحتي</button></div>' +
+        '<div id="tg-tabs" class="tg-tabs"></div><div id="tg-body"></div>';
+    var t = gsTabsList();
+    GSS.tab = (tab && t.some(function (x) { return x[0] === tab; })) ? tab : 'ov';
+    gsPaintTabs(); gsLoad();
+}
+function gsPaintTabs() {
+    var el = document.getElementById('tg-tabs'); if (!el) return;
+    el.innerHTML = gsTabsList().map(function (t) { return '<button class="tg-tab' + (t[0] === GSS.tab ? ' on' : '') + '" data-t="' + t[0] + '" onclick="gsGo(this.dataset.t)">' + t[1] + '</button>'; }).join('');
+}
+function gsGo(t) { GSS.tab = t; gsPaintTabs(); gsLoad(); }
+function gsLoad() {
+    tgBody('<div class="card center" style="color:var(--muted);">جارِ التحميل...</div>');
+    var t = GSS.tab;
+    if (t === 'ov') return gsOverview();
+    if (t === 'tg') return gsTelegrams();
+    if (t === 'dec') return gsDecisions();
+    if (t === 'ppl') return gsPeople('');
+    if (t === 'top') return gsTop();
+    if (t === 'log') return gsLog();
+}
+function gsStat(n, l) { return '<div class="tg-stat"><b>' + n + '</b><span>' + l + '</span></div>'; }
+async function gsOverview() {
+    try {
+        var o = await api('/api/gs/overview', { noLock: true }); GSS.ov = o;
+        var T = o.totals, h = '<div class="card"><b>إجمالي القطاعات الثلاثة (الدوريات • أمن الطرق • المكافحة)</b><div class="tg-grid" style="margin-top:8px;">' +
+            gsStat(T.members, 'إجمالي الأفراد') + gsStat(T.inNow, 'حاضر الآن') + gsStat(T.absent, 'غياب اليوم') + gsStat(T.pendingViolations, 'مخالفات معلقة') + gsStat(T.pendingReports, 'تقارير معلقة') + gsStat(T.pendingLeaves, 'طلبات إجازة معلقة') + gsStat(T.activeLeaves, 'إجازات نشطة') + '</div></div>';
+        h += '<div class="card"><b>📨 البرقيات والقرارات</b><div class="tg-grid" style="margin-top:8px;">' + gsStat(o.telegrams.new, 'برقيات جديدة') + gsStat(o.telegrams.review, 'قيد المراجعة') + gsStat(o.telegrams.forwarded, 'عند القيادة العليا') + gsStat(o.telegrams.answered, 'تم الرد') + gsStat(o.decisions.incoming, 'قرارات واردة بانتظار الإصدار') + gsStat(o.decisions.issued, 'قرارات صادرة') + '</div></div>';
+        h += o.sectors.map(function (s) {
+            var L = s.lead;
+            return '<div class="card"><h3>' + spEsc(s.label) + '</h3><div class="tg-grid">' + gsStat(s.members, 'الأفراد') + gsStat(s.inNow, 'حاضر الآن') + gsStat(s.absent, 'غياب اليوم') + gsStat(s.pendingViolations, 'مخالفات معلقة') + gsStat(s.pendingReports, 'تقارير معلقة') + gsStat(s.pendingLeaves + ' / ' + s.activeLeaves, 'إجازات معلقة / نشطة') + '</div>' +
+                '<div style="font-size:13px;margin-top:10px;line-height:2;">🎖️ القائد: ' + (L.commander ? spEsc(L.commander) : '<span style="color:#f87171;">⚠️ غير معيّن</span>') + '<br>🎖️ النائب: ' + (L.deputy ? spEsc(L.deputy) : '<span style="color:#f87171;">⚠️ غير معيّن</span>') + '<br>👥 مسؤول الأفراد: ' + (L.personnelOfficer ? spEsc(L.personnelOfficer) : '<span style="color:#f87171;">⚠️ غير معيّن</span>') + '</div></div>';
+        }).join('');
+        var g = o.gsLead;
+        h += '<div class="card"><b>🛡️ قيادة الإدارة العامة للأمن العام</b><div style="font-size:13px;margin-top:8px;line-height:2;">القائد: ' + (g.commander ? spEsc(g.commander) : '—') + '<br>النائب: ' + (g.deputy ? spEsc(g.deputy) : '—') + '<br>الإدارة: ' + (g.members.length ? g.members.map(spEsc).join('، ') : '—') + '</div></div>';
+        tgBody(h);
+    } catch (e) { tgErr(e); }
+}
+async function gsTelegrams(filter) {
+    if (filter !== undefined) GSS.filter = filter;
+    try {
+        var r = await api('/api/gs/telegrams?status=' + encodeURIComponent(GSS.filter || ''), { noLock: true });
+        var chips = [['', 'الكل'], ['new', 'جديدة'], ['review', 'قيد المراجعة'], ['forwarded', 'عند القيادة العليا'], ['answered', 'تم الرد'], ['closed', 'مغلقة']].map(function (c) {
+            return '<button class="tg-tab' + (c[0] === (GSS.filter || '') ? ' on' : '') + '" data-f="' + c[0] + '" onclick="gsTelegrams(this.dataset.f)">' + c[1] + '</button>';
+        }).join('');
+        tgBody('<div class="tg-tabs">' + chips + '</div>' + ((r.list || []).map(function (t) { return tgRowHtml(t, 'gs'); }).join('') || '<div class="card center" style="color:var(--muted);">لا توجد برقيات</div>'));
+    } catch (e) { tgErr(e); }
+}
+async function gsDecisions() {
+    try {
+        var r = await api('/api/gs/decisions', { noLock: true });
+        var inc = r.list.filter(function (d) { return d.status === 'incoming'; }), iss = r.list.filter(function (d) { return d.status === 'issued'; });
+        var h = '<div class="card row"><b>📜 القرارات والتعاميم</b><button class="btn sm" onclick="gsIssueForm()">➕ إصدار قرار / تعميم</button></div>';
+        if (inc.length) h += '<div class="card"><b>⭐ واردة من القيادة العليا (بانتظار الإصدار)</b>' + inc.map(function (d) {
+            return '<div class="card" style="margin:8px 0 0;"><b>' + (d.kind === 'circular' ? '📢' : '📜') + ' ' + spEsc(d.title) + '</b><div style="font-size:13px;white-space:pre-wrap;margin-top:4px;">' + spEsc(d.body) + '</div>' +
+                '<div class="row" style="gap:6px;margin-top:8px;justify-content:flex-start;"><button class="btn sm" data-id="' + d.id + '" onclick="gsIssueForm(this.dataset.id)">📤 إصدار رسمي</button><button class="btn danger sm" data-id="' + d.id + '" onclick="gsDelIncoming(this.dataset.id)">حذف</button></div></div>';
+        }).join('') + '</div>';
+        h += iss.map(function (d) {
+            return '<div class="card" style="margin:0 0 8px;cursor:pointer;" data-id="' + d.id + '" onclick="gsReaders(this.dataset.id)"><div class="row"><b>' + (d.kind === 'circular' ? '📢 تعميم' : '📜 قرار') + ' #' + (d.no || '-') + ' — ' + spEsc(d.title) + '</b><span class="tg-pill ' + (d.read >= d.total ? 'answered' : 'new') + '">اطلع ' + d.read + ' من ' + d.total + '</span></div>' +
+                '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' + spEsc(d.issuedByName || '') + ' • ' + tgDate(d.issuedAt) + (d.source === 'hc' ? ' • ⭐ بتوجيه القيادة العليا' : '') + ' — اضغط لمعرفة من اطلع ومن لم يطلع</div></div>';
+        }).join('') || (inc.length ? '' : '<div class="card center" style="color:var(--muted);">ما صدر أي قرار بعد</div>');
+        GSS.decs = r.list; tgBody(h);
+    } catch (e) { tgErr(e); }
+}
+async function gsDelIncoming(id) {
+    if (!(await confirmModal('متأكد تبي تحذف هذا القرار الوارد؟'))) return;
+    try { await api('/api/gs/decisions/' + id, { method: 'DELETE' }); gsDecisions(); } catch (e) { toast(e.message); }
+}
+async function gsReaders(id) {
+    try {
+        var r = await api('/api/gs/decisions/' + id + '/readers', { noLock: true });
+        mdModal('<h3>📜 #' + (r.no || '-') + ' — ' + spEsc(r.title) + '</h3><div style="font-size:13px;margin-bottom:6px;color:#4ade80;">✅ اطلعوا (' + r.read.length + ')</div>' +
+            (r.read.map(function (x) { return '<div style="font-size:13px;">' + spEsc(x.name) + ' <span style="color:var(--muted);font-size:11px;">' + tgDate(x.at) + '</span></div>'; }).join('') || '<div style="font-size:12px;color:var(--muted);">لا أحد</div>') +
+            '<div style="font-size:13px;margin:10px 0 6px;color:#fbbf24;">⏳ لم يطلعوا (' + r.unread.length + ')</div>' +
+            (r.unread.map(function (x) { return '<div style="font-size:13px;">' + spEsc(x.name) + '</div>'; }).join('') || '<div style="font-size:12px;color:var(--muted);">الكل اطلع</div>') +
+            '<button class="btn gray sm" style="margin-top:10px;" onclick="mdModalClose()">إغلاق</button>');
+    } catch (e) { toast(e.message); }
+}
+var GSI = { uids: {}, incomingId: null };
+async function gsIssueForm(incomingId) {
+    GSI = { uids: {}, incomingId: incomingId || null };
+    var inc = incomingId && GSS.decs ? GSS.decs.filter(function (d) { return d.id === incomingId; })[0] : null;
+    var secs = (GSS.ov && GSS.ov.sectorsAll) || [];
+    if (!secs.length) { try { GSS.ov = await api('/api/gs/overview', { noLock: true }); secs = GSS.ov.sectorsAll; } catch (e) { } }
+    mdModal('<h3>📤 إصدار ' + (inc ? 'القرار الوارد' : 'قرار / تعميم') + '</h3>' +
+        '<label>النوع</label><select id="is-kind"><option value="decision"' + (inc && inc.kind === 'decision' ? ' selected' : '') + '>قرار</option><option value="circular"' + (inc && inc.kind === 'circular' ? ' selected' : '') + '>تعميم</option></select>' +
+        '<label>العنوان</label><input id="is-title" maxlength="120" value="' + spEsc(inc ? inc.title : '') + '">' +
+        '<label>نص القرار (يصدر بصيغة رسمية تلقائياً برقم وتاريخ)</label><textarea id="is-body" rows="5" maxlength="4000">' + spEsc(inc ? inc.body : '') + '</textarea>' +
+        '<label>توجيهه إلى:</label><div style="display:grid;gap:4px;font-size:13px;">' +
+        '<label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="is-all" style="width:auto;"> الجميع (كل القطاعات + الضباط)</label>' +
+        secs.map(function (s) { return '<label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" class="is-sec" value="' + spEsc(s.key) + '" style="width:auto;"> ' + spEsc(s.label) + '</label>'; }).join('') +
+        '<label style="display:flex;gap:8px;align-items:center;"><input type="checkbox" id="is-off" style="width:auto;"> الضباط</label></div>' +
+        '<label>أشخاص محددين (اختياري)</label><input id="is-q" placeholder="🔍 ابحث بالاسم" oninput="gsFindPeople(this.value)"><div id="is-res"></div><div id="is-picked" style="font-size:12px;margin-top:6px;"></div>' +
+        '<div class="row" style="gap:8px;margin-top:10px;"><button class="btn" onclick="gsIssueSend()">📤 إصدار</button><button class="btn gray" onclick="mdModalClose()">إلغاء</button></div>');
+}
+var gsFindTimer = null;
+function gsFindPeople(q) {
+    clearTimeout(gsFindTimer);
+    gsFindTimer = setTimeout(async function () {
+        var box = document.getElementById('is-res'); if (!box) return;
+        if (!q.trim()) { box.innerHTML = ''; return; }
+        try {
+            var r = await api('/api/gs/find?q=' + encodeURIComponent(q), { noLock: true });
+            GSI.found = r.list;
+            box.innerHTML = r.list.map(function (p, i) { return '<div class="row" style="padding:4px 0;"><span style="font-size:13px;">' + spEsc(p.name) + ' <span style="color:var(--muted);font-size:11px;">' + spEsc(p.rank || '') + '</span></span><button class="btn sm gray" data-i="' + i + '" onclick="gsPickPerson(this.dataset.i)">إضافة</button></div>'; }).join('') || '<div style="font-size:12px;color:var(--muted);">لا نتائج</div>';
+        } catch (e) { box.innerHTML = ''; }
+    }, 350);
+}
+function gsPickPerson(i) {
+    var p = (GSI.found || [])[parseInt(i, 10)]; if (!p) return;
+    GSI.uids[p.id] = p.name;
+    var el = document.getElementById('is-picked'); if (el) el.textContent = 'المحددين: ' + Object.keys(GSI.uids).map(function (k) { return GSI.uids[k]; }).join('، ');
+}
+async function gsIssueSend() {
+    var secs = Array.prototype.slice.call(document.querySelectorAll('.is-sec')).filter(function (c) { return c.checked; }).map(function (c) { return c.value; });
+    var targets = { all: document.getElementById('is-all').checked, sectors: secs, officers: document.getElementById('is-off').checked, uids: Object.keys(GSI.uids) };
+    if (!targets.all && !secs.length && !targets.officers && !targets.uids.length) return toast('حدد الجهة المعنية');
+    if (!(await confirmModal('راح يصدر ويوصل إشعار للمستلمين المحددين. متأكد؟'))) return;
+    try {
+        var r = await api('/api/gs/decisions/issue', { method: 'POST', body: JSON.stringify({ incomingId: GSI.incomingId, kind: document.getElementById('is-kind').value, title: document.getElementById('is-title').value, body: document.getElementById('is-body').value, targets: targets }) });
+        mdModalClose(); toast('✅ صدر برقم ' + r.no + ' ووصل ' + r.recipients + ' مستلم'); gsDecisions();
+    } catch (e) { toast(e.message); }
+}
+var gsPeopleTimer = null;
+async function gsPeople(q) {
+    try {
+        var r = await api('/api/gs/people?q=' + encodeURIComponent(q || ''), { noLock: true });
+        var head = '<div class="card"><input id="gs-pq" placeholder="🔍 ابحث بالاسم / اليونت / رقم البطاقة" value="' + spEsc(q || '') + '" oninput="gsPeopleType(this.value)"></div><div id="gs-plist">';
+        tgBody(head + gsPeopleRows(r.list) + '</div>');
+    } catch (e) { tgErr(e); }
+}
+function gsPeopleRows(list) {
+    return (list || []).map(function (p) {
+        return '<div class="card" style="margin:0 0 8px;"><div class="row"><b>' + spEsc(p.name || '-') + (p.inNow ? ' 🟢' : '') + '</b><span style="font-size:12px;color:var(--muted);">' + spEsc(p.sector) + '</span></div>' +
+            '<div style="font-size:12px;color:var(--muted);margin-top:4px;">' + spEsc(p.rank || '-') + ' • ' + spEsc(p.unit || '-') + ' • النقاط: ' + p.points + ' • 🌴 ' + (p.leave == null ? '-' : p.leave) + ' • ⚠️ ' + p.warns + (p.blocked ? ' • 🚫 موقوف' : '') + ' • ' + spEsc(p.card) + '</div></div>';
+    }).join('') || '<div class="card center" style="color:var(--muted);">لا نتائج</div>';
+}
+function gsPeopleType(q) {
+    clearTimeout(gsPeopleTimer);
+    gsPeopleTimer = setTimeout(async function () {
+        try { var r = await api('/api/gs/people?q=' + encodeURIComponent(q), { noLock: true }); var el = document.getElementById('gs-plist'); if (el) el.innerHTML = gsPeopleRows(r.list); } catch (e) { }
+    }, 350);
+}
+async function gsTop() {
+    try {
+        var r = await api('/api/gs/top', { noLock: true });
+        tgBody(r.sectors.map(function (s) {
+            return '<div class="card"><h3>🏆 ' + spEsc(s.label) + '</h3>' + (s.list.map(function (p, i) { return '<div class="row" style="padding:4px 0;"><span>' + (i + 1) + '. ' + spEsc(p.name) + ' <span style="color:var(--muted);font-size:12px;">' + spEsc(p.rank || '') + '</span></span><b>' + p.points + '</b></div>'; }).join('') || '<div style="color:var(--muted);font-size:13px;">لا بيانات</div>') + '</div>';
+        }).join(''));
+    } catch (e) { tgErr(e); }
+}
+async function gsLog() {
+    try {
+        var r = await api('/api/gs/log', { noLock: true });
+        tgBody('<div class="card">' + (r.list.map(function (l) { return '<div style="padding:6px 0;border-bottom:1px solid var(--border,#334155);font-size:13px;">' + spEsc(l.text) + '<div style="font-size:11px;color:var(--muted);">' + spEsc(l.by || '') + ' • ' + tgDate(l.at) + '</div></div>'; }).join('') || '<div style="color:var(--muted);">السجل فاضي</div>') + '</div>');
+    } catch (e) { tgErr(e); }
+}
+
+/* ---------- تعيين قيادة الإدارة العامة (لوحة كبار المسؤولين > القطاعات) ---------- */
+async function gsLeadLoad() {
+    var box = document.getElementById('gs-lead-box'); if (!box) return;
+    try {
+        var d = await api('/api/senior/gs', { noLock: true });
+        var one = function (role, label, p) {
+            return '<div class="card" style="padding:8px 12px;margin-top:6px;"><div class="row"><span>' + label + ': <b>' + (p ? spEsc(p.name) : '—') + '</b></span><span>' +
+                '<button class="btn sm" data-r="' + role + '" onclick="gsLeadPicker(this.dataset.r)">' + (p ? 'تغيير' : 'تعيين') + '</button>' +
+                (p ? ' <button class="btn danger sm" data-r="' + role + '" onclick="gsLeadRemove(this.dataset.r, \'\')">إزالة</button>' : '') + '</span></div><div id="gs-pk-' + role + '"></div></div>';
+        };
+        box.innerHTML = '<div class="card"><h3>🛡️ الإدارة العامة للأمن العام</h3><div style="color:var(--muted);font-size:12px;margin-bottom:8px;">مسؤولة عن الدوريات وأمن الطرق والمكافحة — لهم لوحة متابعة واستلام البرقيات وإصدار القرارات.</div>' +
+            one('commander', '🎖️ القائد', d.commander) + one('deputy', '🎖️ النائب', d.deputy) +
+            '<div class="card" style="padding:8px 12px;margin-top:6px;"><div class="row"><b>👥 إدارة الأمن العام</b><button class="btn sm" onclick="gsLeadPicker(\'member\')">➕ إضافة</button></div><div id="gs-pk-member"></div>' +
+            (d.members.map(function (m) { return '<div class="row" style="padding:4px 0;"><span>' + spEsc(m.name) + '</span><button class="btn danger sm" data-id="' + m.id + '" onclick="gsLeadRemove(\'member\', this.dataset.id)">إزالة</button></div>'; }).join('') || '<div style="color:var(--muted);font-size:13px;">لا يوجد أعضاء</div>') + '</div></div>';
+    } catch (e) { box.innerHTML = '<div class="card" style="color:#f87171;">' + spEsc(e.message) + '</div>'; }
+}
+function gsLeadPicker(role) {
+    var el = document.getElementById('gs-pk-' + role); if (!el) return;
+    if (el.innerHTML.trim()) { el.innerHTML = ''; return; }
+    el.innerHTML = '<div style="margin-top:8px;"><input placeholder="🔍 ابحث عن اسم الشخص المسجل بالموقع..." data-r="' + role + '" oninput="gsLeadSearch(this.dataset.r, this.value)"><div id="gs-cd-' + role + '"></div></div>';
+}
+var gsLeadTimer = null;
+function gsLeadSearch(role, q) {
+    clearTimeout(gsLeadTimer);
+    gsLeadTimer = setTimeout(async function () {
+        var box = document.getElementById('gs-cd-' + role); if (!box) return;
+        if (!q.trim()) { box.innerHTML = ''; return; }
+        try {
+            var r = await api('/api/senior/personnel?q=' + encodeURIComponent(q), { noLock: true });
+            var ok = r.list.filter(function (p) { return p.registeredName; });
+            box.innerHTML = ok.map(function (p) { return '<div class="row" style="padding:5px 0;"><span style="font-size:13px;">' + spEsc(p.registeredName) + ' <span style="color:var(--muted);font-size:11px;">' + spEsc(p.unit || '-') + ' • ' + spEsc(p.rank || '') + '</span></span><button class="btn sm" data-r="' + role + '" data-id="' + p.discord + '" onclick="gsLeadAssign(this.dataset.r, this.dataset.id)">تعيين</button></div>'; }).join('') || '<div style="font-size:12px;color:var(--muted);">لا نتائج</div>';
+        } catch (e) { box.innerHTML = '<div style="color:#f87171;font-size:12px;">' + spEsc(e.message) + '</div>'; }
+    }, 350);
+}
+async function gsLeadAssign(role, id) {
+    try { await api('/api/senior/gs/assign', { method: 'POST', body: JSON.stringify({ role: role, discordId: id }) }); toast('تم التعيين'); gsLeadLoad(); }
+    catch (e) { toast(e.message); }
+}
+async function gsLeadRemove(role, id) {
+    if (!(await confirmModal('متأكد تبي تزيله؟'))) return;
+    try { await api('/api/senior/gs/remove', { method: 'POST', body: JSON.stringify({ role: role, discordId: id }) }); toast('تم'); gsLeadLoad(); }
+    catch (e) { toast(e.message); }
 }
 
 `;
